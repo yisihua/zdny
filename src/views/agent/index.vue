@@ -1,6 +1,6 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { computed, h, onMounted, ref } from 'vue'
+import { ElMessage, ElMessageBox, ElOption, ElSelect } from 'element-plus'
 import WorkbenchSide from './components/WorkbenchSide.vue'
 import ChatStage from './components/ChatStage.vue'
 import ChatComposer from './components/ChatComposer.vue'
@@ -8,11 +8,15 @@ import {
   MESSAGE_TYPE_SYSTEM,
   MESSAGE_TYPE_USER,
   createSession as createSessionApi,
+  createSessionGroup as createSessionGroupApi,
   createSessionMessage,
   deleteSession as deleteSessionApi,
+  deleteSessionGroup as deleteSessionGroupApi,
+  fetchSessionGroups,
   fetchSessionMessages,
   fetchSessions,
   renameSession,
+  renameSessionGroup as renameSessionGroupApi,
 } from '@/api/session'
 import {
   llmSessionId,
@@ -36,21 +40,17 @@ import {
 } from './sessionPins.js'
 import {
   buildSessionSections,
-  createSessionGroup,
-  deleteSessionGroup,
-  moveSessionToGroup,
-  pruneSessionGroupStore,
-  readSessionGroupStore,
-  removeSessionFromGroups,
-  renameSessionGroup,
-  toggleSessionGroup,
+  pruneGroupCollapseState,
+  readGroupCollapseState,
+  toggleGroupCollapsed,
 } from './sessionGroups.js'
 import { t } from '@/i18n'
 import '@/styles/system-dialog.css'
 
 const sessions = ref([])
+const groups = ref([])
 const pinnedIds = ref(readPinnedSessionIds())
-const groupStore = ref(readSessionGroupStore())
+const collapseState = ref(readGroupCollapseState())
 const messages = ref([])
 const activeId = ref(null)
 const collapsed = ref(false)
@@ -62,7 +62,7 @@ const sending = ref(false)
 const localExtras = ref({})
 
 const sessionSections = computed(() =>
-  buildSessionSections(sessions.value, groupStore.value, pinnedIds.value),
+  buildSessionSections(sessions.value, groups.value, pinnedIds.value, collapseState.value),
 )
 
 function applySessionOrder(list) {
@@ -73,8 +73,23 @@ function syncPinnedIds(nextIds) {
   pinnedIds.value = writePinnedSessionIds(nextIds)
 }
 
-function syncGroupStore(next) {
-  groupStore.value = next
+function mapSession(item) {
+  return {
+    id: String(item.id),
+    groupId: item.groupId == null || item.groupId === '' ? null : String(item.groupId),
+    title: item.title || t('agent.newTitle'),
+    createdAt: item.createdAt || null,
+    updatedAt: item.updatedAt || null,
+  }
+}
+
+function mapGroup(item) {
+  return {
+    id: String(item.id),
+    name: item.name || '',
+    createdAt: item.createdAt || null,
+    updatedAt: item.updatedAt || null,
+  }
 }
 
 const displayMessages = computed(() => {
@@ -131,6 +146,31 @@ function sessionTitleFromContent(content) {
   return text.length > 40 ? `${text.slice(0, 40)}…` : text
 }
 
+async function loadAllGroups() {
+  try {
+    const records = []
+    let page = 1
+    let totalPages = 1
+    do {
+      const data = await fetchSessionGroups({ page, pageSize: 50 })
+      const pageRecords = Array.isArray(data?.records) ? data.records : []
+      records.push(...pageRecords)
+      const total = Number(data?.total)
+      const size = Number(data?.pageSize) || 50
+      totalPages = Number.isFinite(total) && total > 0 ? Math.ceil(total / size) : 1
+      page += 1
+    } while (page <= totalPages && page <= 20)
+
+    groups.value = records.map(mapGroup)
+    collapseState.value = pruneGroupCollapseState(
+      groups.value.map((item) => item.id),
+      collapseState.value,
+    )
+  } catch {
+    groups.value = []
+  }
+}
+
 async function loadAllSessions() {
   loadingSessions.value = true
   try {
@@ -147,15 +187,9 @@ async function loadAllSessions() {
       page += 1
     } while (page <= totalPages && page <= 20)
 
-    const mapped = records.map((item) => ({
-      id: String(item.id),
-      title: item.title || t('agent.newTitle'),
-      createdAt: item.createdAt || null,
-      updatedAt: item.updatedAt || null,
-    }))
+    const mapped = records.map(mapSession)
     const alive = new Set(mapped.map((item) => item.id))
     syncPinnedIds(pinnedIds.value.filter((id) => alive.has(id)))
-    syncGroupStore(pruneSessionGroupStore([...alive], groupStore.value))
     sessions.value = applySessionOrder(mapped)
 
     if (activeId.value && !sessions.value.some((item) => item.id === activeId.value)) {
@@ -167,6 +201,10 @@ async function loadAllSessions() {
   } finally {
     loadingSessions.value = false
   }
+}
+
+async function refreshWorkbench() {
+  await Promise.all([loadAllGroups(), loadAllSessions()])
 }
 
 async function loadMessages(sessionId) {
@@ -218,17 +256,21 @@ async function selectSession(id) {
   await loadMessages(next)
 }
 
-async function createSession() {
+function normalizeGroupId(groupId) {
+  if (groupId == null || groupId === '') return null
+  if (typeof groupId === 'string' || typeof groupId === 'number') return String(groupId)
+  return null
+}
+
+async function createSession(groupId = null) {
   if (sending.value) return
   sending.value = true
   try {
-    const data = await createSessionApi({ title: t('agent.newTitle') })
-    const session = {
-      id: String(data.id),
-      title: data.title || t('agent.newTitle'),
-      createdAt: data.createdAt || null,
-      updatedAt: data.updatedAt || null,
-    }
+    const data = await createSessionApi({
+      title: t('agent.newTitle'),
+      groupId: normalizeGroupId(groupId),
+    })
+    const session = mapSession(data)
     sessions.value = applySessionOrder([session, ...sessions.value.filter((item) => item.id !== session.id)])
     activeId.value = session.id
     messages.value = []
@@ -238,6 +280,56 @@ async function createSession() {
     // request interceptor already shows message
   } finally {
     sending.value = false
+  }
+}
+
+/** 顶部/空态「新建会话」：已有分组时先选择归属 */
+async function onCreateSessionClick() {
+  if (sending.value) return
+  if (!groups.value.length) {
+    await createSession(null)
+    return
+  }
+
+  const ungroupedValue = '__ungrouped__'
+  const selected = ref(ungroupedValue)
+  try {
+    await ElMessageBox({
+      title: t('agent.newSessionPickTitle'),
+      customClass: 'system-message-box',
+      modalClass: 'system-message-box-modal',
+      showCancelButton: true,
+      confirmButtonText: t('agent.newSessionConfirm'),
+      cancelButtonText: t('system.cancel'),
+      message: () =>
+        h('div', { class: 'session-group-pick' }, [
+          h('p', { class: 'session-group-pick__tip' }, t('agent.newSessionPickTip')),
+          h(
+            ElSelect,
+            {
+              modelValue: selected.value,
+              'onUpdate:modelValue': (value) => {
+                selected.value = value
+              },
+              filterable: true,
+              clearable: false,
+              placeholder: t('agent.newSessionPickPh'),
+              teleported: true,
+              popperClass: 'system-select-dropdown',
+              style: { width: '100%' },
+            },
+            () => [
+              h(ElOption, { value: ungroupedValue, label: t('agent.ungrouped'), key: 'ungrouped' }),
+              ...groups.value.map((group) =>
+                h(ElOption, { value: group.id, label: group.name, key: group.id }),
+              ),
+            ],
+          ),
+        ]),
+    })
+    await createSession(selected.value === ungroupedValue ? null : selected.value)
+  } catch {
+    // cancelled
   }
 }
 
@@ -262,14 +354,16 @@ async function onCreateGroup() {
       inputValidator: (input) => {
         const name = String(input || '').trim()
         if (!name) return t('agent.groupNameRequired')
-        if (name.length > 64) return t('agent.groupNameLong')
+        if (name.length > 256) return t('agent.groupNameLong')
         return true
       },
     })
-    syncGroupStore(createSessionGroup(value, groupStore.value))
+    const data = await createSessionGroupApi(value)
+    const group = mapGroup(data)
+    groups.value = [group, ...groups.value.filter((item) => item.id !== group.id)]
     ElMessage.success(t('agent.groupCreated'))
   } catch {
-    // cancelled
+    // cancelled or failed
   }
 }
 
@@ -286,14 +380,16 @@ async function onRenameGroup(group) {
       inputValidator: (input) => {
         const name = String(input || '').trim()
         if (!name) return t('agent.groupNameRequired')
-        if (name.length > 64) return t('agent.groupNameLong')
+        if (name.length > 256) return t('agent.groupNameLong')
         return true
       },
     })
-    syncGroupStore(renameSessionGroup(group.id, value, groupStore.value))
+    const data = await renameSessionGroupApi(group.id, value)
+    const next = mapGroup(data)
+    groups.value = groups.value.map((item) => (item.id === group.id ? next : item))
     ElMessage.success(t('agent.groupRenamed'))
   } catch {
-    // cancelled
+    // cancelled or failed
   }
 }
 
@@ -307,20 +403,30 @@ async function onDeleteGroup(group) {
       confirmButtonText: t('system.remove'),
       cancelButtonText: t('system.cancel'),
     })
-    syncGroupStore(deleteSessionGroup(group.id, groupStore.value))
+    await deleteSessionGroupApi(group.id)
+    const removedIds = new Set(
+      sessions.value.filter((item) => String(item.groupId || '') === String(group.id)).map((item) => item.id),
+    )
+    groups.value = groups.value.filter((item) => item.id !== String(group.id))
+    sessions.value = applySessionOrder(sessions.value.filter((item) => !removedIds.has(item.id)))
+    removedIds.forEach((id) => syncPinnedIds(removePinnedSessionId(id)))
+    collapseState.value = pruneGroupCollapseState(
+      groups.value.map((item) => item.id),
+      collapseState.value,
+    )
+    if (activeId.value && removedIds.has(activeId.value)) {
+      activeId.value = null
+      messages.value = []
+      draft.value = ''
+    }
     ElMessage.success(t('agent.groupDeleted'))
   } catch {
-    // cancelled
+    // cancelled or failed (含组内任务未结束 409)
   }
 }
 
 function onToggleGroup(groupId) {
-  syncGroupStore(toggleSessionGroup(groupId, groupStore.value))
-}
-
-function onMoveSession({ sessionId, groupId }) {
-  if (!sessionId) return
-  syncGroupStore(moveSessionToGroup(sessionId, groupId, groupStore.value))
+  collapseState.value = toggleGroupCollapsed(groupId, collapseState.value)
 }
 
 async function onRename(session) {
@@ -362,7 +468,6 @@ async function onDelete(session) {
     })
     await deleteSessionApi(session.id)
     syncPinnedIds(removePinnedSessionId(session.id))
-    syncGroupStore(removeSessionFromGroups(session.id, groupStore.value))
     sessions.value = applySessionOrder(sessions.value.filter((item) => item.id !== session.id))
     const nextExtras = { ...localExtras.value }
     delete nextExtras[session.id]
@@ -401,16 +506,12 @@ async function ensureSession(content) {
   let sessionId = activeId.value
   if (!sessionId) {
     const created = await createSessionApi({ title: sessionTitleFromContent(content) })
-    sessionId = String(created.id)
-    sessions.value = applySessionOrder([
-      {
-        id: sessionId,
-        title: created.title || sessionTitleFromContent(content),
-        createdAt: created.createdAt || null,
-        updatedAt: created.updatedAt || null,
-      },
-      ...sessions.value,
-    ])
+    const session = mapSession({
+      ...created,
+      title: created.title || sessionTitleFromContent(content),
+    })
+    sessionId = session.id
+    sessions.value = applySessionOrder([session, ...sessions.value])
     activeId.value = sessionId
     messages.value = []
     return sessionId
@@ -469,9 +570,11 @@ async function send(text) {
     const localWorkflowIds = []
     let streamError = ''
 
+    const currentSession = sessions.value.find((item) => item.id === sessionId)
     await streamSessionChat({
       sessionId: llmSessionId(sessionId),
       question: content,
+      groupId: currentSession?.groupId || null,
       onEvent: (event) => {
         if (event.type === 'output') {
           outputText += event.delta || ''
@@ -552,6 +655,10 @@ async function send(text) {
       patchLocalExtra(sessionId, streamTextId, { streaming: false, thinking: false })
     }
   } catch (error) {
+    if (error?.status === 409) {
+      // 分组与会话不一致：刷新列表后按当前 groupId 再发
+      loadAllSessions().catch(() => {})
+    }
     if (sessionId && streamTextId) {
       patchLocalExtra(sessionId, streamTextId, {
         content: error?.message || t('chat.llmFailed'),
@@ -656,7 +763,7 @@ async function runPlot(id) {
 }
 
 onMounted(async () => {
-  await loadAllSessions()
+  await refreshWorkbench()
   if (sessions.value[0]) {
     await selectSession(sessions.value[0].id)
   }
@@ -669,12 +776,13 @@ onMounted(async () => {
       :collapsed="collapsed"
       :sessions="sessions"
       :sections="sessionSections"
-      :groups="groupStore.groups"
+      :groups="groups"
       :active-id="activeId"
       :pinned-ids="pinnedIds"
       :loading="loadingSessions"
       @toggle="collapsed = !collapsed"
-      @create="createSession"
+      @create="onCreateSessionClick"
+      @create-in-group="createSession"
       @select="selectSession"
       @rename="onRename"
       @delete="onDelete"
@@ -683,13 +791,13 @@ onMounted(async () => {
       @rename-group="onRenameGroup"
       @delete-group="onDeleteGroup"
       @toggle-group="onToggleGroup"
-      @move-session="onMoveSession"
     />
     <section class="chat">
       <ChatStage
         :messages="displayMessages"
         :loading="loadingMessages"
-        @create="createSession"
+        :session-id="activeId"
+        @create="onCreateSessionClick"
         @expand="collapsed = !collapsed"
         @plot-update="updatePlot"
         @plot-run="runPlot"

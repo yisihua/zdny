@@ -3,11 +3,14 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import WorkflowNode from './WorkflowNode.vue'
 import { streamAgentRun } from '@/api/agentRun'
+import { fetchWorkflowTask } from '@/api/llmChat'
+import { registerQueuedTask } from '@/api/task'
 import { collectAlgorithmOuts, uploadAlgorithmOutsToDataset } from '@/api/workflowOutputs'
 import { t } from '@/i18n'
 
 const props = defineProps({
   group: { type: Object, required: true },
+  sessionId: { type: String, default: '' },
 })
 
 const emit = defineEmits(['run-start', 'outputs'])
@@ -157,16 +160,61 @@ async function start() {
   starting.value = true
   eventId.value = ''
   abortCtrl = new AbortController()
-  emit('run-start', props.group)
 
   try {
+    let workflowTask = props.group?.workflowTask || null
+    console.log('[workflow] group keys', props.group ? Object.keys(props.group) : null)
+    console.log('[workflow] group.workflowTask (raw)', workflowTask)
+    console.log('[workflow] group.workflowTaskUrl', props.group?.workflowTaskUrl || null)
+
+    if (!workflowTask?.startUrl && props.group?.workflowTaskUrl) {
+      workflowTask = await fetchWorkflowTask(props.group.workflowTaskUrl)
+      console.log('[workflow] fetched workflowTask', workflowTask)
+    }
+
+    const startUrl = workflowTask?.startUrl || ''
+    const projectId = workflowTask?.body?.projectId || props.group?.projectId || ''
+    console.log('[workflow] workflowTask.startUrl', startUrl)
+    console.log('[workflow] workflowTask.body.projectId', projectId)
+
+    if (!projectId) {
+      throw new Error('缺少 workflowTask.body.projectId，无法创建任务')
+    }
+    if (!startUrl) {
+      throw new Error('缺少 workflowTask.startUrl，无法启动执行')
+    }
+
+    console.log('[workflow] register task before run', {
+      sessionId: props.sessionId,
+      algorithmId: root.id,
+      algorithmName: root.name,
+      startUrl,
+      projectId,
+    })
+    const queued = await registerQueuedTask({
+      sessionId: props.sessionId,
+      algorithm: root,
+      confirmation: workflowTask?.body?.confirmation || '确认计划及输入数据',
+      projectId,
+      workflowTask,
+    })
+    const taskId = String(queued?.id || '')
+    console.log('[workflow] /api/tasks response id', taskId)
+    console.log('[workflow] queued task output', queued)
+
+    emit('run-start', props.group)
+
     console.log('[workflow] start run', {
       id: root.id,
       name: root.name,
+      taskId,
+      startUrl,
       children: (root.children || []).map((item) => item.id),
     })
     await streamAgentRun({
       algorithm: root,
+      taskId,
+      startUrl,
       signal: abortCtrl.signal,
       onEvent: (event) => {
         console.log('[workflow] onEvent', event.type, {
@@ -195,7 +243,8 @@ async function start() {
   } catch (error) {
     console.error('[workflow] run failed', error)
     if (error?.name === 'AbortError') return
-    ElMessage.error(error?.message || t('workflow.runFailed'))
+    const message = error?.message || error?.msg || t('workflow.runFailed')
+    if (!error?.payload && !error?.response) ElMessage.error(message)
     if (root.status === 'pending') root.status = 'failed'
   } finally {
     starting.value = false

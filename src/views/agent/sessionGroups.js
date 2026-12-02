@@ -1,175 +1,88 @@
 import { sortSessionsByPinOrder } from './sessionPins.js'
 
-const STORAGE_KEY = 'agent.sessionGroups'
+const COLLAPSE_KEY = 'agent.sessionGroupCollapse'
 export const UNGROUPED_ID = ''
 
 function storageKey() {
   const userId = localStorage.getItem('userId') || localStorage.getItem('username') || 'anonymous'
-  return `${STORAGE_KEY}:${userId}`
+  return `${COLLAPSE_KEY}:${userId}`
 }
 
-function emptyStore() {
-  return {
-    groups: [],
-    membership: {},
-    ungroupedCollapsed: false,
-  }
-}
-
-export function readSessionGroupStore() {
+/** 仅本地保存折叠状态；分组与归属以服务端为准 */
+export function readGroupCollapseState() {
   try {
     const raw = localStorage.getItem(storageKey())
-    if (!raw) return emptyStore()
+    if (!raw) return {}
     const parsed = JSON.parse(raw)
-    const groups = Array.isArray(parsed?.groups)
-      ? parsed.groups
-          .map((item) => ({
-            id: String(item?.id || ''),
-            name: String(item?.name || '').trim(),
-            collapsed: Boolean(item?.collapsed),
-          }))
-          .filter((item) => item.id && item.name)
-      : []
-    const membership = {}
-    if (parsed?.membership && typeof parsed.membership === 'object') {
-      Object.entries(parsed.membership).forEach(([sessionId, groupId]) => {
-        const sid = String(sessionId || '')
-        const gid = String(groupId || '')
-        if (!sid || !gid) return
-        if (!groups.some((group) => group.id === gid)) return
-        membership[sid] = gid
-      })
-    }
-    return {
-      groups,
-      membership,
-      ungroupedCollapsed: Boolean(parsed?.ungroupedCollapsed),
-    }
+    if (!parsed || typeof parsed !== 'object') return {}
+    const next = {}
+    Object.entries(parsed).forEach(([id, collapsed]) => {
+      next[String(id)] = Boolean(collapsed)
+    })
+    return next
   } catch {
-    return emptyStore()
+    return {}
   }
 }
 
-export function writeSessionGroupStore(store) {
-  const next = {
-    groups: Array.isArray(store?.groups) ? store.groups : [],
-    membership: store?.membership && typeof store.membership === 'object' ? store.membership : {},
-    ungroupedCollapsed: Boolean(store?.ungroupedCollapsed),
-  }
+export function writeGroupCollapseState(state) {
+  const next = state && typeof state === 'object' ? state : {}
   localStorage.setItem(storageKey(), JSON.stringify(next))
   return next
 }
 
-export function createSessionGroup(name, store = readSessionGroupStore()) {
-  const title = String(name || '').trim()
-  if (!title) return store
-  const group = {
-    id: `sg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    name: title.slice(0, 64),
-    collapsed: false,
-  }
-  return writeSessionGroupStore({
-    ...store,
-    groups: [...store.groups, group],
+/** 未记录时默认收起 */
+export function isGroupCollapsed(groupId, state = {}) {
+  const id = groupId == null ? UNGROUPED_ID : String(groupId)
+  return state[id] !== false
+}
+
+export function toggleGroupCollapsed(groupId, state = readGroupCollapseState()) {
+  const id = groupId == null ? UNGROUPED_ID : String(groupId)
+  return writeGroupCollapseState({
+    ...state,
+    [id]: !isGroupCollapsed(id, state),
   })
 }
 
-export function renameSessionGroup(groupId, name, store = readSessionGroupStore()) {
-  const title = String(name || '').trim().slice(0, 64)
-  if (!title) return store
-  return writeSessionGroupStore({
-    ...store,
-    groups: store.groups.map((item) => (item.id === String(groupId) ? { ...item, name: title } : item)),
+export function pruneGroupCollapseState(aliveGroupIds, state = readGroupCollapseState()) {
+  const alive = new Set((aliveGroupIds || []).map(String))
+  alive.add(UNGROUPED_ID)
+  const next = {}
+  Object.entries(state || {}).forEach(([id, collapsed]) => {
+    if (!alive.has(String(id))) return
+    next[String(id)] = Boolean(collapsed)
   })
+  return writeGroupCollapseState(next)
 }
 
-export function deleteSessionGroup(groupId, store = readSessionGroupStore()) {
-  const id = String(groupId)
-  const membership = { ...store.membership }
-  Object.keys(membership).forEach((sessionId) => {
-    if (membership[sessionId] === id) delete membership[sessionId]
-  })
-  return writeSessionGroupStore({
-    ...store,
-    groups: store.groups.filter((item) => item.id !== id),
-    membership,
-  })
-}
-
-export function toggleSessionGroup(groupId, store = readSessionGroupStore()) {
-  const id = String(groupId)
-  if (id === UNGROUPED_ID) {
-    return writeSessionGroupStore({
-      ...store,
-      ungroupedCollapsed: !store.ungroupedCollapsed,
-    })
-  }
-  return writeSessionGroupStore({
-    ...store,
-    groups: store.groups.map((item) =>
-      item.id === id ? { ...item, collapsed: !item.collapsed } : item,
-    ),
-  })
-}
-
-export function moveSessionToGroup(sessionId, groupId, store = readSessionGroupStore()) {
-  const sid = String(sessionId)
-  const gid = groupId ? String(groupId) : UNGROUPED_ID
-  const membership = { ...store.membership }
-  if (!gid || !store.groups.some((item) => item.id === gid)) {
-    delete membership[sid]
-  } else {
-    membership[sid] = gid
-  }
-  return writeSessionGroupStore({ ...store, membership })
-}
-
-export function removeSessionFromGroups(sessionId, store = readSessionGroupStore()) {
-  const sid = String(sessionId)
-  if (!(sid in store.membership)) return store
-  const membership = { ...store.membership }
-  delete membership[sid]
-  return writeSessionGroupStore({ ...store, membership })
-}
-
-export function pruneSessionGroupStore(aliveIds, store = readSessionGroupStore()) {
-  const alive = new Set((aliveIds || []).map(String))
-  const membership = {}
-  Object.entries(store.membership || {}).forEach(([sessionId, groupId]) => {
-    if (!alive.has(String(sessionId))) return
-    if (!store.groups.some((item) => item.id === String(groupId))) return
-    membership[String(sessionId)] = String(groupId)
-  })
-  return writeSessionGroupStore({ ...store, membership })
-}
-
-export function buildSessionSections(sessions, store = readSessionGroupStore(), pinnedIds = []) {
+/**
+ * 按服务端 groupId 组装侧栏分区。
+ * @param {Array} sessions 含 groupId 的会话
+ * @param {Array} groups 服务端分组列表
+ * @param {Array} pinnedIds 置顶顺序
+ * @param {Record<string, boolean>} collapseState 本地折叠
+ */
+export function buildSessionSections(sessions, groups = [], pinnedIds = [], collapseState = {}) {
   const list = Array.isArray(sessions) ? sessions : []
-  const byId = new Map(list.map((item) => [String(item.id), item]))
-  const used = new Set()
+  const groupList = Array.isArray(groups) ? groups : []
 
-  const sections = store.groups.map((group) => {
-    const items = []
-    Object.entries(store.membership).forEach(([sessionId, groupId]) => {
-      if (String(groupId) !== group.id) return
-      const session = byId.get(String(sessionId))
-      if (!session) return
-      items.push(session)
-      used.add(String(sessionId))
-    })
+  const sections = groupList.map((group) => {
+    const id = String(group.id)
+    const items = list.filter((item) => String(item.groupId || '') === id)
     return {
-      id: group.id,
+      id,
       name: group.name,
-      collapsed: Boolean(group.collapsed),
+      collapsed: isGroupCollapsed(id, collapseState),
       sessions: sortSessionsByPinOrder(items, pinnedIds),
     }
   })
 
-  const ungrouped = list.filter((item) => !used.has(String(item.id)))
+  const ungrouped = list.filter((item) => item.groupId == null || item.groupId === '')
   sections.push({
     id: UNGROUPED_ID,
     nameKey: 'agent.ungrouped',
-    collapsed: Boolean(store.ungroupedCollapsed),
+    collapsed: isGroupCollapsed(UNGROUPED_ID, collapseState),
     sessions: sortSessionsByPinOrder(ungrouped, pinnedIds),
   })
 

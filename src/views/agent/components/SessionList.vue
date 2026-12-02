@@ -1,6 +1,6 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ArrowDown, Delete, EditPen, FolderAdd, FolderOpened, Top } from '@element-plus/icons-vue'
+import { computed } from 'vue'
+import { ArrowDown, Delete, EditPen, FolderAdd, FolderOpened, Plus, Top } from '@element-plus/icons-vue'
 import { UNGROUPED_ID } from '../sessionGroups.js'
 import { t } from '@/i18n'
 
@@ -18,15 +18,12 @@ const emit = defineEmits([
   'rename',
   'delete',
   'pin',
+  'create',
   'create-group',
   'rename-group',
   'delete-group',
   'toggle-group',
-  'move-session',
 ])
-
-const moveMenu = ref(null)
-const rootEl = ref(null)
 
 const hasGroups = computed(() => props.groups.length > 0)
 const showGrouped = computed(() => hasGroups.value || props.sections.some((item) => item.id !== UNGROUPED_ID))
@@ -39,49 +36,10 @@ function sectionTitle(section) {
   if (section?.nameKey) return t(section.nameKey)
   return section?.name || t('agent.ungrouped')
 }
-
-function openMoveMenu(session, event) {
-  const rect = event.currentTarget.getBoundingClientRect()
-  moveMenu.value = {
-    sessionId: String(session.id),
-    groupId: currentGroupId(session.id),
-    x: Math.min(rect.left, window.innerWidth - 180),
-    y: rect.bottom + 4,
-  }
-}
-
-function currentGroupId(sessionId) {
-  const sid = String(sessionId)
-  const found = props.sections.find(
-    (section) => section.id !== UNGROUPED_ID && section.sessions.some((item) => String(item.id) === sid),
-  )
-  return found?.id || UNGROUPED_ID
-}
-
-function chooseGroup(groupId) {
-  if (!moveMenu.value) return
-  emit('move-session', { sessionId: moveMenu.value.sessionId, groupId })
-  moveMenu.value = null
-}
-
-function onDocPointer(event) {
-  if (!moveMenu.value) return
-  const target = event.target
-  if (rootEl.value?.contains(target)) return
-  moveMenu.value = null
-}
-
-onMounted(() => {
-  document.addEventListener('pointerdown', onDocPointer)
-})
-
-onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', onDocPointer)
-})
 </script>
 
 <template>
-  <section ref="rootEl" class="history">
+  <section class="history">
     <div class="label-row">
       <p class="label">{{ t('agent.recent') }}</p>
       <button type="button" class="group-add" :title="t('agent.groupCreate')" @click="emit('create-group')">
@@ -91,7 +49,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="loading" class="state">{{ t('system.loading') }}</div>
-    <div v-else-if="!sessions.length" class="state">{{ t('agent.sessionEmpty') }}</div>
+    <div v-else-if="!sessions.length && !groups.length" class="state">{{ t('agent.sessionEmpty') }}</div>
 
     <div v-else class="scroll">
       <template v-if="showGrouped">
@@ -105,13 +63,22 @@ onBeforeUnmount(() => {
               <strong>{{ sectionTitle(section) }}</strong>
               <em>{{ section.sessions.length }}</em>
             </button>
-            <div v-if="section.id" class="group-actions">
-              <button type="button" :title="t('agent.groupRename')" @click.stop="emit('rename-group', section)">
-                <el-icon :size="13"><EditPen /></el-icon>
+            <div class="group-actions">
+              <button
+                type="button"
+                :title="t('agent.groupNewSession')"
+                @click.stop="emit('create', section.id || null)"
+              >
+                <el-icon :size="13"><Plus /></el-icon>
               </button>
-              <button type="button" :title="t('agent.groupDelete')" @click.stop="emit('delete-group', section)">
-                <el-icon :size="13"><Delete /></el-icon>
-              </button>
+              <template v-if="section.id">
+                <button type="button" :title="t('agent.groupRename')" @click.stop="emit('rename-group', section)">
+                  <el-icon :size="13"><EditPen /></el-icon>
+                </button>
+                <button type="button" :title="t('agent.groupDelete')" @click.stop="emit('delete-group', section)">
+                  <el-icon :size="13"><Delete /></el-icon>
+                </button>
+              </template>
             </div>
           </header>
 
@@ -138,13 +105,6 @@ onBeforeUnmount(() => {
                   @click.stop="emit('pin', item)"
                 >
                   <el-icon :size="14"><Top /></el-icon>
-                </button>
-                <button
-                  type="button"
-                  :title="t('agent.groupMove')"
-                  @click.stop="openMoveMenu(item, $event)"
-                >
-                  <el-icon :size="14"><FolderOpened /></el-icon>
                 </button>
                 <button type="button" :title="t('agent.rename')" @click.stop="emit('rename', item)">
                   <el-icon :size="14"><EditPen /></el-icon>
@@ -177,9 +137,6 @@ onBeforeUnmount(() => {
             >
               <el-icon :size="14"><Top /></el-icon>
             </button>
-            <button type="button" :title="t('agent.groupMove')" @click.stop="openMoveMenu(item, $event)">
-              <el-icon :size="14"><FolderOpened /></el-icon>
-            </button>
             <button type="button" :title="t('agent.rename')" @click.stop="emit('rename', item)">
               <el-icon :size="14"><EditPen /></el-icon>
             </button>
@@ -190,33 +147,6 @@ onBeforeUnmount(() => {
         </li>
       </ul>
     </div>
-
-    <Teleport to="body">
-      <div
-        v-if="moveMenu"
-        class="move-menu"
-        :style="{ left: `${moveMenu.x}px`, top: `${moveMenu.y}px` }"
-        @pointerdown.stop
-      >
-        <button
-          type="button"
-          :class="{ 'is-on': moveMenu.groupId === UNGROUPED_ID }"
-          @click="chooseGroup(UNGROUPED_ID)"
-        >
-          {{ t('agent.ungrouped') }}
-        </button>
-        <button
-          v-for="group in groups"
-          :key="group.id"
-          type="button"
-          :class="{ 'is-on': moveMenu.groupId === group.id }"
-          @click="chooseGroup(group.id)"
-        >
-          {{ group.name }}
-        </button>
-        <p v-if="!groups.length" class="menu-empty">{{ t('agent.groupNone') }}</p>
-      </div>
-    </Teleport>
   </section>
 </template>
 
@@ -235,13 +165,13 @@ onBeforeUnmount(() => {
   gap: 8px;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 
 .label {
   margin: 0;
-  color: rgba(190, 230, 210, 0.62);
-  font-size: 13px;
+  color: rgba(214, 245, 228, 0.62);
+  font-size: 12px;
 }
 
 .group-add {
@@ -252,91 +182,73 @@ onBeforeUnmount(() => {
   padding: 0 8px;
   border: 1px solid rgba(140, 220, 175, 0.28);
   border-radius: 8px;
-  color: rgba(214, 245, 228, 0.86);
-  background: rgba(8, 36, 28, 0.55);
+  color: rgba(214, 245, 228, 0.88);
+  background: rgba(3, 18, 14, 0.45);
   font: inherit;
   font-size: 12px;
   cursor: pointer;
 }
 
 .group-add:hover {
-  color: #8dffc8;
-  border-color: rgba(140, 220, 175, 0.5);
+  border-color: rgba(140, 240, 174, 0.5);
+  color: #edfff6;
 }
 
 .state {
-  padding: 18px 8px;
+  padding: 24px 8px;
   color: rgba(214, 245, 228, 0.55);
   font-size: 13px;
   text-align: center;
 }
 
 .scroll {
-  display: flex;
   flex: 1;
-  flex-direction: column;
-  gap: 10px;
   min-height: 0;
-  padding: 0 6px 0 0;
-  overflow-x: hidden;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(120, 210, 160, 0.55) rgba(3, 18, 14, 0.35);
-}
-
-.scroll::-webkit-scrollbar {
-  width: 8px;
-}
-
-.scroll::-webkit-scrollbar-thumb {
-  border-radius: 8px;
-  background: rgba(120, 210, 160, 0.45);
+  overflow: auto;
+  padding-right: 2px;
 }
 
 .group {
-  display: grid;
-  gap: 6px;
+  margin-bottom: 10px;
 }
 
 .group-head {
   display: flex;
   gap: 4px;
   align-items: center;
+  margin-bottom: 6px;
 }
 
 .group-toggle {
   display: flex;
   flex: 1;
+  min-width: 0;
   gap: 6px;
   align-items: center;
-  min-width: 0;
-  padding: 6px 8px;
-  border: 1px solid transparent;
+  padding: 4px 6px;
+  border: 0;
   border-radius: 8px;
-  color: rgba(214, 245, 228, 0.86);
-  background: rgba(3, 18, 14, 0.28);
+  color: rgba(214, 245, 228, 0.82);
+  background: transparent;
   font: inherit;
-  text-align: left;
   cursor: pointer;
 }
 
 .group-toggle:hover {
-  border-color: rgba(140, 220, 175, 0.22);
-  background: rgba(8, 36, 28, 0.45);
+  background: rgba(8, 36, 28, 0.55);
 }
 
 .group-toggle strong {
   overflow: hidden;
   font-size: 13px;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .group-toggle em {
   margin-left: auto;
-  color: rgba(214, 245, 228, 0.55);
+  color: rgba(214, 245, 228, 0.5);
   font-style: normal;
   font-size: 12px;
 }
@@ -351,6 +263,7 @@ onBeforeUnmount(() => {
 
 .group-actions {
   display: flex;
+  flex: 0 0 auto;
   gap: 2px;
 }
 
@@ -360,23 +273,19 @@ onBeforeUnmount(() => {
   height: 24px;
   place-items: center;
   padding: 0;
-  border: 1px solid transparent;
+  border: 0;
   border-radius: 6px;
-  color: rgba(214, 245, 228, 0.7);
+  color: rgba(214, 245, 228, 0.72);
   background: transparent;
   cursor: pointer;
 }
 
 .group-actions button:hover {
   color: #8dffc8;
-  border-color: rgba(140, 220, 175, 0.28);
-  background: rgba(8, 36, 28, 0.55);
+  background: rgba(8, 36, 28, 0.7);
 }
 
 ul {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -390,42 +299,43 @@ ul {
 
 li {
   position: relative;
+  margin-bottom: 6px;
 }
 
 .session {
+  display: block;
   width: 100%;
-  padding: 12px 14px;
-  border: 1px solid rgba(140, 220, 175, 0.16);
+  padding: 10px 12px;
+  padding-right: 96px;
+  border: 1px solid transparent;
   border-radius: 10px;
   color: #e7fff4;
-  background: rgba(3, 18, 14, 0.45);
+  background: rgba(8, 36, 28, 0.45);
   font: inherit;
+  font-size: 13px;
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, padding 0.15s ease;
 }
 
 .session span {
-  display: -webkit-box;
+  display: block;
   overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 li:hover .session {
-  padding-right: 118px;
+  border-color: rgba(140, 220, 175, 0.22);
 }
 
 .session:hover,
 .session.is-active {
-  border-color: rgba(120, 235, 175, 0.7);
-  box-shadow: 0 0 12px rgba(60, 210, 140, 0.18);
+  border-color: rgba(140, 240, 174, 0.42);
+  background: rgba(16, 64, 48, 0.72);
 }
 
 li.is-pinned .session {
-  border-color: rgba(140, 220, 175, 0.36);
-  background: rgba(8, 40, 28, 0.58);
+  border-color: rgba(140, 240, 174, 0.28);
 }
 
 .actions {
@@ -471,44 +381,5 @@ li:focus-within .actions {
   color: #042117;
   border-color: transparent;
   background: linear-gradient(180deg, #8cf0ae, #2fbf6a);
-}
-
-.move-menu {
-  position: fixed;
-  z-index: 80;
-  display: grid;
-  gap: 4px;
-  min-width: 148px;
-  max-width: 220px;
-  padding: 6px;
-  border: 1px solid rgba(140, 220, 175, 0.28);
-  border-radius: 10px;
-  background: rgba(6, 28, 22, 0.98);
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
-}
-
-.move-menu button {
-  padding: 8px 10px;
-  border: 0;
-  border-radius: 8px;
-  color: #e7fff4;
-  background: transparent;
-  font: inherit;
-  font-size: 13px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.move-menu button:hover,
-.move-menu button.is-on {
-  color: #042117;
-  background: linear-gradient(90deg, #8cf0ae, #2fbf6a);
-}
-
-.menu-empty {
-  margin: 0;
-  padding: 8px;
-  color: rgba(214, 245, 228, 0.55);
-  font-size: 12px;
 }
 </style>

@@ -4,6 +4,7 @@ import { ArrowLeft, FolderOpened, Files } from '@element-plus/icons-vue'
 import {
   MESSAGE_TYPE_SYSTEM,
   MESSAGE_TYPE_USER,
+  fetchSessionGroups,
   fetchSessionMessages,
   fetchSessions,
 } from '@/api/session'
@@ -15,19 +16,18 @@ import {
 import {
   UNGROUPED_ID,
   buildSessionSections,
-  readSessionGroupStore,
 } from '@/views/agent/sessionGroups.js'
 import { t } from '@/i18n'
 
 const loading = ref(false)
 const loadingMessages = ref(false)
 const sessions = ref([])
+const groups = ref([])
 const messages = ref([])
-const groupStore = ref(readSessionGroupStore())
 const activeGroupId = ref(null)
 const activeSession = ref(null)
 
-const sections = computed(() => buildSessionSections(sessions.value, groupStore.value, []))
+const sections = computed(() => buildSessionSections(sessions.value, groups.value, [], {}))
 
 const cards = computed(() =>
   sections.value.map((section) => ({
@@ -96,31 +96,62 @@ function toViewMessage(item) {
   }
 }
 
+async function loadGroups() {
+  const records = []
+  let page = 1
+  let totalPages = 1
+  do {
+    const data = await fetchSessionGroups({ page, pageSize: 50 })
+    const pageRecords = Array.isArray(data?.records) ? data.records : []
+    records.push(...pageRecords)
+    const total = Number(data?.total)
+    const size = Number(data?.pageSize) || 50
+    totalPages = Number.isFinite(total) && total > 0 ? Math.ceil(total / size) : 1
+    page += 1
+  } while (page <= totalPages && page <= 20)
+
+  groups.value = records.map((item) => ({
+    id: String(item.id),
+    name: item.name || '',
+    createdAt: item.createdAt || null,
+    updatedAt: item.updatedAt || null,
+  }))
+}
+
 async function loadSessions() {
   loading.value = true
   try {
-    groupStore.value = readSessionGroupStore()
-    const records = []
-    let page = 1
-    let totalPages = 1
-    do {
-      const data = await fetchSessions({ page, pageSize: 50 })
-      const pageRecords = Array.isArray(data?.records) ? data.records : []
-      records.push(...pageRecords)
-      const total = Number(data?.total)
-      const size = Number(data?.pageSize) || 50
-      totalPages = Number.isFinite(total) && total > 0 ? Math.ceil(total / size) : 1
-      page += 1
-    } while (page <= totalPages && page <= 20)
+    const [, sessionPage] = await Promise.all([
+      loadGroups().catch(() => {
+        groups.value = []
+      }),
+      (async () => {
+        const records = []
+        let page = 1
+        let totalPages = 1
+        do {
+          const data = await fetchSessions({ page, pageSize: 50 })
+          const pageRecords = Array.isArray(data?.records) ? data.records : []
+          records.push(...pageRecords)
+          const total = Number(data?.total)
+          const size = Number(data?.pageSize) || 50
+          totalPages = Number.isFinite(total) && total > 0 ? Math.ceil(total / size) : 1
+          page += 1
+        } while (page <= totalPages && page <= 20)
+        return records
+      })(),
+    ])
 
-    sessions.value = records.map((item) => ({
+    sessions.value = sessionPage.map((item) => ({
       id: String(item.id),
+      groupId: item.groupId == null || item.groupId === '' ? null : String(item.groupId),
       title: item.title || t('agent.newTitle'),
       createdAt: item.createdAt || null,
       updatedAt: item.updatedAt || null,
     }))
   } catch {
     sessions.value = []
+    groups.value = []
   } finally {
     loading.value = false
   }

@@ -10,6 +10,7 @@ import { renderMarkdown } from '@/utils/markdown'
 const props = defineProps({
   messages: { type: Array, default: () => [] },
   loading: { type: Boolean, default: false },
+  sessionId: { type: String, default: '' },
 })
 
 defineEmits(['create', 'expand', 'plot-update', 'plot-run', 'workflow-run-start', 'workflow-outputs'])
@@ -50,6 +51,7 @@ watch(
         <WorkflowBoard
           v-else-if="item.type === 'workflow'"
           :group="item.group"
+          :session-id="sessionId"
           @run-start="$emit('workflow-run-start', item.id, $event)"
           @outputs="$emit('workflow-outputs', item.id, $event)"
         />

@@ -9,7 +9,6 @@ import PermissionPanel from './components/PermissionPanel.vue'
 import ServicePanel from './components/ServicePanel.vue'
 import ResourcePanel from './components/ResourcePanel.vue'
 import SessionLogPanel from './components/SessionLogPanel.vue'
-import LogPanel from './components/LogPanel.vue'
 import { createServices } from './data.js'
 
 const active = ref('role')
@@ -55,7 +54,6 @@ function removeService(id) {
     />
     <ResourcePanel v-else-if="active === 'resource'" />
     <SessionLogPanel v-else-if="active === 'sessionLog'" />
-    <LogPanel v-else-if="active === 'log'" />
   </div>
 </template>
 

@@ -16,7 +16,6 @@ const items = [
   { id: 'service', key: 'system.service' },
   { id: 'resource', key: 'system.resource' },
   { id: 'sessionLog', key: 'system.sessionLog' },
-  { id: 'log', key: 'system.log' },
 ]
 </script>
 

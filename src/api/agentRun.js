@@ -58,28 +58,41 @@ export function toAgentRunAlgorithm(node) {
   }
 }
 
+function resolveRunUrl(startUrl) {
+  const raw = String(startUrl || '').trim()
+  if (!raw) return `${llmBase()}/agent-runs`
+  if (/^https?:\/\//i.test(raw)) return raw
+  if (raw.startsWith('/v1/') || raw.startsWith('/api/')) return raw
+  if (raw.startsWith('v1/') || raw.startsWith('api/')) return `/${raw}`
+  return `${llmBase()}/${raw.replace(/^\//, '')}`
+}
+
 /**
- * 触发算法执行：POST /v1/agent-runs（SSE）
+ * 触发算法执行：优先 POST workflowTask.startUrl（SSE）
  * onEvent({ type:'progress'|'error'|'done', eventId?, status?, algorithm?, error? })
  */
-export async function streamAgentRun({ algorithm, signal, onEvent }) {
+export async function streamAgentRun({ algorithm, taskId, startUrl, signal, onEvent }) {
   const payload = toAgentRunAlgorithm(algorithm)
   if (!payload) throw new Error('缺少 algorithm')
+  if (!taskId) throw new Error('缺少 taskId')
 
-  const url = `${llmBase()}/agent-runs`
-  const body = JSON.stringify({ algorithm: payload })
+  const url = resolveRunUrl(startUrl)
+  const body = JSON.stringify({ algorithm: payload, taskId: String(taskId) })
   const token = localStorage.getItem('token')
   const headers = {
     Accept: 'text/event-stream',
     'Content-Type': 'application/json',
     'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
   }
   if (token) headers.Authorization = `Bearer ${token}`
 
-  log('request', {
+  log('request (SSE)', {
     url,
+    startUrl: startUrl || null,
     method: 'POST',
     headers,
+    taskId,
     bodyPreview: body.slice(0, 500),
     algorithmId: payload.id,
     childCount: payload.children?.length || 0,
@@ -93,7 +106,7 @@ export async function streamAgentRun({ algorithm, signal, onEvent }) {
   })
 
   const contentType = response.headers.get('content-type') || ''
-  log('response meta', {
+  log('response meta (SSE)', {
     ok: response.ok,
     status: response.status,
     statusText: response.statusText,
@@ -112,7 +125,12 @@ export async function streamAgentRun({ algorithm, signal, onEvent }) {
     let message = `启动执行失败（${response.status}）`
     try {
       const json = JSON.parse(detail)
-      message = json?.error?.message || json?.message || json?.msg || message
+      message =
+        json?.detail ||
+        json?.error?.message ||
+        json?.message ||
+        json?.msg ||
+        message
     } catch {
       if (detail && !detail.startsWith('<')) message = detail.slice(0, 200)
     }
@@ -123,8 +141,10 @@ export async function streamAgentRun({ algorithm, signal, onEvent }) {
     throw new Error('浏览器不支持流式响应')
   }
 
-  // 若服务端误返回普通 JSON（非 SSE），直接读完并打印
-  if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
+  // startUrl 与 agent-runs 一样按 SSE 读流；仅在明确是单包 JSON 且不是 event-stream 时兜底
+  const isExplicitJson =
+    contentType.includes('application/json') && !contentType.includes('text/event-stream')
+  if (isExplicitJson) {
     const text = await response.text()
     log('non-SSE json body', text.slice(0, 2000))
     try {
@@ -147,11 +167,12 @@ export async function streamAgentRun({ algorithm, signal, onEvent }) {
         return
       }
     } catch {
-      // fall through
+      // fall through to stream parse attempt below is impossible after text() consumed
     }
     throw new Error('执行接口返回了非流式 JSON，未包含 progress 数据')
   }
 
+  log('reading SSE stream from', url)
   const reader = response.body.getReader()
   const decoder = new TextDecoder('utf-8')
   let buffer = ''

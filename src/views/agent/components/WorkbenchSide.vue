@@ -19,11 +19,11 @@ const emit = defineEmits([
   'rename',
   'delete',
   'pin',
+  'create-in-group',
   'create-group',
   'rename-group',
   'delete-group',
   'toggle-group',
-  'move-session',
 ])
 </script>
 
@@ -49,11 +49,11 @@ const emit = defineEmits([
         @rename="emit('rename', $event)"
         @delete="emit('delete', $event)"
         @pin="emit('pin', $event)"
+        @create="emit('create-in-group', $event)"
         @create-group="emit('create-group')"
         @rename-group="emit('rename-group', $event)"
         @delete-group="emit('delete-group', $event)"
         @toggle-group="emit('toggle-group', $event)"
-        @move-session="emit('move-session', $event)"
       />
     </template>
   </aside>
