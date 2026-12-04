@@ -2,10 +2,16 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import WorkflowNode from './WorkflowNode.vue'
-import { streamAgentRun } from '@/api/agentRun'
+import { fetchAgentRunSnapshot, streamAgentRun } from '@/api/agentRun'
 import { fetchWorkflowTask } from '@/api/llmChat'
 import { registerQueuedTask } from '@/api/task'
-import { collectAlgorithmOuts, uploadAlgorithmOutsToDataset } from '@/api/workflowOutputs'
+import { markAlgorithmTreeDone } from '@/api/llmChat'
+import {
+  collectAlgorithmOuts,
+  normalizePendingPublications,
+  // publishPendingPublications, // 暂不用 output-references；改用 absolutePath + 旧 filePaths 导入
+  uploadAlgorithmOutsToDataset,
+} from '@/api/workflowOutputs'
 import { t } from '@/i18n'
 
 const props = defineProps({
@@ -13,7 +19,7 @@ const props = defineProps({
   sessionId: { type: String, default: '' },
 })
 
-const emit = defineEmits(['run-start', 'outputs'])
+const emit = defineEmits(['run-start', 'run-done', 'outputs'])
 
 const starting = ref(false)
 const uploadingOuts = ref(false)
@@ -46,15 +52,25 @@ const summaryStatus = computed(() => {
   return 'pending'
 })
 const summaryProgress = computed(() => {
-  const nodes = children.value.length ? children.value : props.group.algorithm ? [props.group.algorithm] : []
+  const root = props.group.algorithm
+  if (root?.status === 'succeeded' || summaryStatus.value === 'succeeded') return 100
+  const nodes = children.value.length ? children.value : root ? [root] : []
   if (!nodes.length) return 0
-  const total = nodes.reduce((sum, item) => sum + clampProgress(item.progress), 0)
+  if (nodes.every((item) => item.status === 'succeeded')) return 100
+  const total = nodes.reduce((sum, item) => {
+    if (item.status === 'succeeded') return sum + 100
+    return sum + clampProgress(item.progress)
+  }, 0)
   return Math.round(total / nodes.length)
 })
 const summaryText = computed(() => {
   if (phase.value === 'idle') return t('workflow.notStarted')
-  if (props.group.algorithm?.status === 'succeeded') return `${t('workflow.allDone')} · ${summaryProgress.value || 100}%`
-  if (props.group.algorithm?.status === 'failed') return `${t('workflow.failed')} · ${summaryProgress.value}%`
+  if (props.group.algorithm?.status === 'succeeded' || summaryStatus.value === 'succeeded') {
+    return `${t('workflow.allDone')} · ${summaryProgress.value}%`
+  }
+  if (props.group.algorithm?.status === 'failed' || summaryStatus.value === 'failed') {
+    return `${t('workflow.failed')} · ${summaryProgress.value}%`
+  }
   if (phase.value === 'running') {
     return `${t('workflow.branch', { busy: busy.value, total: children.value.length })} · ${summaryProgress.value}%`
   }
@@ -113,15 +129,60 @@ function onUploadProgress(event) {
   uploadProgress.value = Number(event?.percent) || 0
 }
 
-async function publishOutputs(root) {
+async function resolvePendingPublications(pendingList = [], runEventId = '') {
+  let publications = normalizePendingPublications(pendingList)
+  if (publications.length) return publications
+  if (!runEventId) return []
+
+  try {
+    const snapshot = await fetchAgentRunSnapshot(runEventId, { signal: abortCtrl?.signal })
+    publications = normalizePendingPublications(
+      snapshot?.pendingPublications ??
+        snapshot?.pendingPublication ??
+        snapshot?.progress?.pendingPublications ??
+        snapshot?.progress?.pendingPublication,
+    )
+    console.log('[workflow] snapshot pendingPublications', publications)
+  } catch (error) {
+    console.warn('[workflow] fetch snapshot failed', error)
+  }
+  return publications
+}
+
+async function publishOutputs(root, pendingList = [], runEventId = '', taskId = '') {
   if (uploadingOuts.value) return
   uploadingOuts.value = true
   uploadProgress.value = 0
   uploadPhase.value = 'upload'
-  uploadCount.value = collectAlgorithmOuts(root).filter((item) => item.url).length
+
+  const publications = await resolvePendingPublications(pendingList, runEventId)
+  const treeOuts = collectAlgorithmOuts(root)
+  const resolvedTaskId =
+    String(taskId || '') ||
+    String(publications.find((item) => item?.taskId)?.taskId || '')
+  console.log('[workflow] publish structure dump', {
+    taskId: resolvedTaskId || null,
+    algorithmOuts: treeOuts,
+    pendingPublications: publications,
+    rootOuts: root?.outs,
+    childrenOuts: (root?.children || []).map((item) => ({
+      id: item.id,
+      name: item.name,
+      outs: item.outs,
+    })),
+  })
+
+  // 暂屏蔽数据集 imports；改走文档 17.3 POST /api/tasks/{id}/outputs
+  uploadCount.value =
+    publications.reduce((sum, pub) => sum + (Array.isArray(pub?.outputs) ? pub.outputs.length : 0), 0) ||
+    treeOuts.filter((item) => item.url || item.absolutePath).length
+
   try {
     const files = await uploadAlgorithmOutsToDataset(root, undefined, {
       onProgress: onUploadProgress,
+      pendingPublications: publications,
+      taskId: resolvedTaskId,
+      signal: abortCtrl?.signal,
     })
     if (!files.length) {
       ElMessage.info(t('workflow.outputsEmpty'))
@@ -145,6 +206,33 @@ function stop() {
     abortCtrl = null
   }
   starting.value = false
+}
+
+function collectSelectedInputs(root, workflow) {
+  const selected = {}
+
+  function takeInputs(inputs) {
+    if (!Array.isArray(inputs)) return
+    inputs.forEach((input) => {
+      const name = String(input?.name || '').trim()
+      if (!name) return
+      const value = input.value ?? input.default
+      if (value === undefined) return
+      selected[name] = value
+    })
+  }
+
+  function walk(node) {
+    if (!node || typeof node !== 'object') return
+    takeInputs(node.inputs)
+    const children = Array.isArray(node.children) ? node.children : []
+    children.forEach(walk)
+  }
+
+  walk(root)
+  const nodes = Array.isArray(workflow?.nodes) ? workflow.nodes : []
+  nodes.forEach((node) => takeInputs(node?.inputs))
+  return selected
 }
 
 async function start() {
@@ -184,6 +272,13 @@ async function start() {
       throw new Error('缺少 workflowTask.startUrl，无法启动执行')
     }
 
+    const selectedInputs = collectSelectedInputs(root, props.group?.workflow)
+    console.log('[workflow] selected inputs', selectedInputs)
+    const recalculate = selectedInputs.recalculate
+    if (recalculate != null && recalculate !== '') {
+      console.log('[workflow] recalculate', recalculate)
+    }
+
     console.log('[workflow] register task before run', {
       sessionId: props.sessionId,
       algorithmId: root.id,
@@ -204,16 +299,24 @@ async function start() {
 
     emit('run-start', props.group)
 
+    const runBody = { taskId }
+    if (recalculate != null && recalculate !== '') {
+      runBody.recalculate = String(recalculate)
+    }
+    console.log('[workflow] start run body', runBody)
     console.log('[workflow] start run', {
       id: root.id,
       name: root.name,
       taskId,
       startUrl,
+      recalculate: runBody.recalculate || null,
       children: (root.children || []).map((item) => item.id),
     })
+    let pendingPublications = []
+    let runStatus = ''
     await streamAgentRun({
-      algorithm: root,
       taskId,
+      recalculate: runBody.recalculate,
       startUrl,
       signal: abortCtrl.signal,
       onEvent: (event) => {
@@ -223,10 +326,17 @@ async function start() {
           error: event.error,
           rootStatus: event.algorithm?.status,
           rootProgress: event.algorithm?.progress,
+          pendingPublicationCount: event.pendingPublications?.length || 0,
         })
         if (event.type === 'progress') {
           if (event.eventId) eventId.value = event.eventId
+          if (event.status) runStatus = event.status
           if (event.algorithm) syncNode(root, event.algorithm)
+          const nextPending = normalizePendingPublications(event.pendingPublications)
+          if (nextPending.length) {
+            pendingPublications = nextPending
+            console.log('[workflow] pendingPublications', pendingPublications)
+          }
           return
         }
         if (event.type === 'error') {
@@ -239,7 +349,17 @@ async function start() {
         }
       },
     })
-    await publishOutputs(root)
+    console.log('[workflow] run finished', {
+      status: runStatus,
+      eventId: eventId.value,
+      pendingPublicationCount: pendingPublications.length,
+      pendingPublications,
+    })
+    await publishOutputs(root, pendingPublications, eventId.value, taskId)
+    if (root.status !== 'failed') {
+      markAlgorithmTreeDone(root)
+      emit('run-done', props.group)
+    }
   } catch (error) {
     console.error('[workflow] run failed', error)
     if (error?.name === 'AbortError') return

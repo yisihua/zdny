@@ -13,7 +13,7 @@ const props = defineProps({
   sessionId: { type: String, default: '' },
 })
 
-defineEmits(['create', 'expand', 'plot-update', 'plot-run', 'workflow-run-start', 'workflow-outputs'])
+defineEmits(['create', 'expand', 'plot-update', 'plot-run', 'workflow-run-start', 'workflow-run-done', 'workflow-outputs'])
 
 const stage = ref(null)
 
@@ -39,7 +39,12 @@ watch(
 
     <div v-if="loading" class="hint">{{ t('system.loading') }}</div>
     <div v-else-if="messages.length" class="thread">
-      <article v-for="item in messages" :key="item.id" :class="[item.role, item.type]">
+      <article
+        v-for="item in messages"
+        v-show="item.type !== 'workflow_done'"
+        :key="item.id"
+        :class="[item.role, item.type]"
+      >
         <PlotForm
           v-if="item.type === 'plot'"
           :form="item.form"
@@ -53,6 +58,7 @@ watch(
           :group="item.group"
           :session-id="sessionId"
           @run-start="$emit('workflow-run-start', item.id, $event)"
+          @run-done="$emit('workflow-run-done', item.id, $event)"
           @outputs="$emit('workflow-outputs', item.id, $event)"
         />
         <WorkflowOutputs v-else-if="item.type === 'outputs'" :files="item.files || []" />
@@ -61,7 +67,7 @@ watch(
           <i /><i /><i />
         </div>
         <div
-          v-else
+          v-else-if="item.type !== 'workflow_done'"
           class="md"
           :class="{ streaming: item.streaming, failed: item.failed }"
           v-html="messageHtml(item)"

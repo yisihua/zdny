@@ -19,11 +19,15 @@ import {
   renameSessionGroup as renameSessionGroupApi,
 } from '@/api/session'
 import {
+  applyWorkflowCompletionToMessages,
   llmSessionId,
+  markAlgorithmTreeDone,
   parseAlgorithmGroupMessage,
+  parseWorkflowDoneMessage,
   parseWorkflowOutputsMessage,
   parseWorkflowRunMessage,
   serializeAlgorithmGroupMessage,
+  serializeWorkflowDoneMessage,
   serializeWorkflowOutputsMessage,
   serializeWorkflowRunMessage,
   streamSessionChat,
@@ -94,8 +98,8 @@ function mapGroup(item) {
 
 const displayMessages = computed(() => {
   const extras = localExtras.value[activeId.value] || []
-  if (!extras.length) return messages.value
-  return [...messages.value, ...extras]
+  const merged = extras.length ? [...messages.value, ...extras] : messages.value
+  return applyWorkflowCompletionToMessages(merged)
 })
 
 function toUiMessage(item) {
@@ -128,6 +132,15 @@ function toUiMessage(item) {
         files: outputFiles,
       }
     }
+    const doneInfo = parseWorkflowDoneMessage(item.content)
+    if (doneInfo) {
+      return {
+        ...base,
+        type: 'workflow_done',
+        groupId: doneInfo.groupId || '',
+        content: '',
+      }
+    }
     const runInfo = parseWorkflowRunMessage(item.content)
     if (runInfo) {
       return {
@@ -138,6 +151,32 @@ function toUiMessage(item) {
   }
 
   return base
+}
+
+function markWorkflowMessageDone(workflowMessageId, group) {
+  const targetId = String(workflowMessageId || '')
+  const groupId = String(group?.id || group?.algorithm?.id || '')
+
+  const markList = (list) =>
+    list.map((item) => {
+      if (item?.type !== 'workflow' || !item.group?.algorithm) return item
+      const sameMessage = targetId && item.id === targetId
+      const sameGroup = groupId && String(item.group.id || item.group.algorithm.id || '') === groupId
+      if (!sameMessage && !sameGroup) return item
+      markAlgorithmTreeDone(item.group.algorithm)
+      return item
+    })
+
+  messages.value = markList(messages.value)
+
+  const sessionId = activeId.value
+  if (!sessionId) return
+  const extras = localExtras.value[sessionId] || []
+  if (!extras.length) return
+  localExtras.value = {
+    ...localExtras.value,
+    [sessionId]: markList(extras),
+  }
 }
 
 function sessionTitleFromContent(content) {
@@ -708,9 +747,28 @@ async function onWorkflowRunStart(_workflowId, group) {
   }
 }
 
-async function onWorkflowOutputs(_workflowId, files) {
+async function onWorkflowRunDone(workflowId, group) {
+  markWorkflowMessageDone(workflowId, group)
+  const sessionId = activeId.value
+  if (!sessionId) return
+  const payload = serializeWorkflowDoneMessage(group)
+  if (!payload) return
+  try {
+    const saved = await createSessionMessage(sessionId, {
+      content: payload,
+      messageType: MESSAGE_TYPE_SYSTEM,
+      jobId: null,
+    })
+    messages.value = [...messages.value, toUiMessage(saved)]
+  } catch (error) {
+    console.warn('[workflow-done] save failed', error)
+  }
+}
+
+async function onWorkflowOutputs(workflowId, files) {
   const sessionId = activeId.value
   if (!sessionId || !Array.isArray(files) || !files.length) return
+  markWorkflowMessageDone(workflowId)
   // 整包保存：files 展示项 + imports 接口原始回调
   const content = serializeWorkflowOutputsMessage({
     files,
@@ -802,6 +860,7 @@ onMounted(async () => {
         @plot-update="updatePlot"
         @plot-run="runPlot"
         @workflow-run-start="onWorkflowRunStart"
+        @workflow-run-done="onWorkflowRunDone"
         @workflow-outputs="onWorkflowOutputs"
       />
       <ChatComposer v-model="draft" :disabled="sending" @send="send" />

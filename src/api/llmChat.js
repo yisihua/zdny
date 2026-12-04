@@ -142,6 +142,83 @@ export function parseWorkflowRunMessage(content) {
   }
 }
 
+/** 递归标记算法树为已完成（用于运行结束与历史恢复） */
+export function markAlgorithmTreeDone(node) {
+  if (!node || typeof node !== 'object') return
+  node.status = 'succeeded'
+  node.progress = 100
+  const children = Array.isArray(node.children) ? node.children : []
+  children.forEach(markAlgorithmTreeDone)
+}
+
+/** 写入会话：工作流已完成（页面切换后恢复「已完成」） */
+export function serializeWorkflowDoneMessage(group) {
+  const name = group?.name || group?.algorithm?.name || '工作流'
+  return JSON.stringify({
+    type: 'workflow_done',
+    groupId: group?.id || group?.algorithm?.id || '',
+    name,
+    text: `已完成：${name}`,
+    at: new Date().toISOString(),
+  })
+}
+
+export function parseWorkflowDoneMessage(content) {
+  const raw = String(content || '').trim()
+  if (!raw.startsWith('{')) return null
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed?.type !== 'workflow_done') return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 根据后续 outputs / workflow_done 标记，把历史工作流卡片恢复为已完成。
+ */
+export function applyWorkflowCompletionToMessages(messages) {
+  const list = Array.isArray(messages) ? messages : []
+  const doneGroupIds = new Set()
+
+  list.forEach((item) => {
+    if (item?.type === 'workflow_done' && item.groupId) {
+      doneGroupIds.add(String(item.groupId))
+    }
+  })
+
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i]
+    if (item?.type !== 'workflow' || !item.group?.algorithm) continue
+
+    const groupId = String(item.group.id || item.group.algorithm.id || '')
+    let done = Boolean(groupId && doneGroupIds.has(groupId))
+    if (item.group.algorithm.status === 'succeeded') done = true
+
+    if (!done) {
+      for (let j = i + 1; j < list.length; j += 1) {
+        const later = list[j]
+        if (later?.type === 'workflow') break
+        if (later?.type === 'outputs') {
+          done = true
+          break
+        }
+        if (later?.type === 'workflow_done') {
+          if (!later.groupId || String(later.groupId) === groupId) {
+            done = true
+            break
+          }
+        }
+      }
+    }
+
+    if (done) markAlgorithmTreeDone(item.group.algorithm)
+  }
+
+  return list
+}
+
 /** 会话落库时保留的上传回调 / 展示字段 */
 const WORKFLOW_OUTPUT_KEYS = [
   'id',

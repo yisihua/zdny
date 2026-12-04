@@ -243,8 +243,9 @@ onBeforeUnmount(closePreview)
         <div class="meta">
           <em>{{ fileBadge(file) }}</em>
           <div class="text">
-            <strong>{{ file.originalName || file.name }}</strong>
-            <small v-if="file.nodeName">{{ t('workflow.outputFrom', { name: file.nodeName }) }}</small>
+            <strong>{{ file.presentation?.title || file.originalName || file.name }}</strong>
+            <small v-if="file.originalName && file.presentation?.title">{{ file.originalName }}</small>
+            <small v-else-if="file.nodeName">{{ t('workflow.outputFrom', { name: file.nodeName }) }}</small>
             <small
               v-if="!hasFileUrl(file) && (file.value || file.display)"
               class="value"

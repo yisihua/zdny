@@ -124,3 +124,138 @@ export async function registerQueuedTask({
   if (!taskId) throw new Error('创建任务成功但未返回 id')
   return { ...task, id: taskId }
 }
+
+function normalizeFilePathList(filePaths) {
+  if (filePaths == null || filePaths === '') return []
+  const list = typeof filePaths === 'string' ? [filePaths] : Array.from(filePaths)
+  return list.map((item) => String(item || '').trim()).filter(Boolean)
+}
+
+/**
+ * 文档 17.3：POST /api/tasks/{id}/outputs
+ * multipart：name / dataType / module / filePaths|files
+ * 成功 data：ProjectFile[]
+ */
+export function registerTaskOutputs(
+  taskId,
+  { name, dataType, module, files, filePaths, onProgress, signal } = {},
+) {
+  const id = asId(taskId)
+  if (!id) return Promise.reject(new Error('缺少 taskId，无法登记任务产物'))
+
+  const datasetName = String(name || '').trim()
+  const type = String(dataType || '').trim()
+  const mod = String(module || '').trim()
+  const fileList = Array.from(files || [])
+  const pathList = normalizeFilePathList(filePaths)
+
+  if (!datasetName) return Promise.reject(new Error('缺少产物数据集 name'))
+  if (!type) return Promise.reject(new Error('缺少 dataType'))
+  if (!mod) return Promise.reject(new Error('缺少 module'))
+  if (!fileList.length && !pathList.length) {
+    return Promise.reject(new Error('请提供 files 或 filePaths'))
+  }
+
+  const form = new FormData()
+  form.append('name', datasetName.slice(0, 256))
+  form.append('dataType', type)
+  form.append('module', mod)
+  fileList.forEach((file) => {
+    const relative = file.webkitRelativePath || file.name
+    form.append('files', file, relative)
+  })
+  pathList.forEach((path) => {
+    form.append('filePaths', path)
+  })
+
+  const token = localStorage.getItem('token')
+  const base = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/$/, '')
+  const url = `${base}/tasks/${encodeURIComponent(id)}/outputs`
+
+  console.log('[tasks] POST outputs', {
+    url,
+    taskId: id,
+    name: datasetName,
+    dataType: type,
+    module: mod,
+    filePathCount: pathList.length,
+    fileCount: fileList.length,
+    filePaths: pathList,
+  })
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', url)
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+
+    const abort = () => {
+      xhr.abort()
+      const error = new Error('上传已取消')
+      error.name = 'AbortError'
+      reject(error)
+    }
+    if (signal) {
+      if (signal.aborted) {
+        abort()
+        return
+      }
+      signal.addEventListener('abort', abort, { once: true })
+    }
+
+    xhr.upload.onprogress = (event) => {
+      if (!event.lengthComputable) {
+        onProgress?.({ loaded: event.loaded, total: 0, percent: 0, phase: 'upload' })
+        return
+      }
+      const percent = Math.max(0, Math.min(99, Math.round((event.loaded / event.total) * 100)))
+      onProgress?.({ loaded: event.loaded, total: event.total, percent, phase: 'upload' })
+    }
+
+    xhr.upload.onload = () => {
+      onProgress?.({ loaded: 0, total: 0, percent: 99, phase: 'processing' })
+    }
+
+    xhr.onerror = () => reject(new Error('网络异常，登记任务产物失败'))
+    xhr.onabort = () => {
+      const error = new Error('上传已取消')
+      error.name = 'AbortError'
+      reject(error)
+    }
+
+    xhr.onload = () => {
+      let payload = null
+      try {
+        payload = JSON.parse(xhr.responseText || 'null')
+      } catch {
+        payload = null
+      }
+
+      if (xhr.status === 409 || payload?.code === 409) {
+        const error = new Error(payload?.msg || payload?.message || '任务产物登记冲突')
+        error.code = 409
+        error.payload = payload
+        reject(error)
+        return
+      }
+
+      if (xhr.status < 200 || xhr.status >= 300 || (payload && payload.code !== 0 && payload.code !== 200)) {
+        const message =
+          payload?.msg ||
+          payload?.message ||
+          payload?.error?.message ||
+          `登记任务产物失败（${xhr.status}）`
+        const error = new Error(message)
+        error.code = payload?.code || xhr.status
+        error.payload = payload
+        reject(error)
+        return
+      }
+
+      onProgress?.({ loaded: 0, total: 0, percent: 100, phase: 'done' })
+      resolve(payload?.data)
+    }
+
+    onProgress?.({ loaded: 0, total: 0, percent: 0, phase: 'upload' })
+    xhr.send(form)
+  })
+}

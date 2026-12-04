@@ -9,6 +9,13 @@ function log(...args) {
   console.log('[agent-runs]', ...args)
 }
 
+function normalizePendingList(raw) {
+  if (!raw) return []
+  if (Array.isArray(raw)) return raw.filter((item) => item && typeof item === 'object')
+  if (typeof raw === 'object') return [raw]
+  return []
+}
+
 function parseSseBlock(block) {
   const lines = String(block || '')
     .split(/\r?\n/)
@@ -67,17 +74,53 @@ function resolveRunUrl(startUrl) {
   return `${llmBase()}/${raw.replace(/^\//, '')}`
 }
 
+/** GET /v1/agent-runs/{event_id} 进度快照（含 pendingPublications） */
+export async function fetchAgentRunSnapshot(eventId, { signal } = {}) {
+  const id = String(eventId || '').trim()
+  if (!id) throw new Error('缺少 event_id')
+  const url = `${llmBase()}/agent-runs/${encodeURIComponent(id)}`
+  const token = localStorage.getItem('token')
+  const headers = { Accept: 'application/json' }
+  if (token) headers.Authorization = `Bearer ${token}`
+
+  log('snapshot request', { url })
+  const response = await fetch(url, { method: 'GET', headers, signal })
+  const text = await response.text()
+  let json = null
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {
+    json = null
+  }
+  if (!response.ok) {
+    const message =
+      json?.detail ||
+      json?.error?.message ||
+      json?.message ||
+      json?.msg ||
+      `读取任务快照失败（${response.status}）`
+    throw new Error(message)
+  }
+  log('snapshot response', {
+    keys: json && typeof json === 'object' ? Object.keys(json) : [],
+    status: json?.status || json?.progress?.status || '',
+  })
+  return json
+}
+
 /**
  * 触发算法执行：优先 POST workflowTask.startUrl（SSE）
- * onEvent({ type:'progress'|'error'|'done', eventId?, status?, algorithm?, error? })
+ * body: { taskId, recalculate? }，解析逻辑不变
  */
-export async function streamAgentRun({ algorithm, taskId, startUrl, signal, onEvent }) {
-  const payload = toAgentRunAlgorithm(algorithm)
-  if (!payload) throw new Error('缺少 algorithm')
+export async function streamAgentRun({ taskId, recalculate, startUrl, signal, onEvent }) {
   if (!taskId) throw new Error('缺少 taskId')
 
   const url = resolveRunUrl(startUrl)
-  const body = JSON.stringify({ algorithm: payload, taskId: String(taskId) })
+  const bodyPayload = { taskId: String(taskId) }
+  if (recalculate != null && recalculate !== '') {
+    bodyPayload.recalculate = String(recalculate)
+  }
+  const body = JSON.stringify(bodyPayload)
   const token = localStorage.getItem('token')
   const headers = {
     Accept: 'text/event-stream',
@@ -92,10 +135,8 @@ export async function streamAgentRun({ algorithm, taskId, startUrl, signal, onEv
     startUrl: startUrl || null,
     method: 'POST',
     headers,
-    taskId,
+    body: bodyPayload,
     bodyPreview: body.slice(0, 500),
-    algorithmId: payload.id,
-    childCount: payload.children?.length || 0,
   })
 
   const response = await fetch(url, {
@@ -205,19 +246,38 @@ export async function streamAgentRun({ algorithm, taskId, startUrl, signal, onEv
     }
 
     const type = parsed?.type || eventName
-    if (type === 'progress' || parsed?.algorithm || parsed?.event_id) {
+    if (type === 'progress' || parsed?.algorithm || parsed?.event_id || parsed?.pendingPublications || parsed?.pendingPublication) {
+      let pendingPublications = normalizePendingList(
+        parsed.pendingPublications ?? parsed.pendingPublication,
+      )
+      if (!pendingPublications.length) {
+        // 兼容嵌套在 progress / data 下的清单
+        pendingPublications = normalizePendingList(
+          parsed.progress?.pendingPublications ??
+            parsed.progress?.pendingPublication ??
+            parsed.data?.pendingPublications ??
+            parsed.data?.pendingPublication,
+        )
+      }
       log('progress', {
         type,
         eventId: parsed.event_id || '',
         status: parsed.status || '',
+        keys: Object.keys(parsed || {}),
         rootStatus: parsed.algorithm?.status,
         rootProgress: parsed.algorithm?.progress,
+        rootOuts: parsed.algorithm?.outs,
+        pendingPublicationCount: pendingPublications.length,
+        pendingSample: pendingPublications[0]?.outputs?.[0] || null,
       })
       onEvent?.({
         type: 'progress',
         eventId: parsed.event_id || '',
         status: parsed.status || '',
         algorithm: parsed.algorithm || null,
+        pendingPublications,
+        pendingPublication: pendingPublications[0] || null,
+        raw: parsed,
       })
       return false
     }
