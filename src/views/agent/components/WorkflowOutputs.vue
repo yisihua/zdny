@@ -9,6 +9,7 @@ import {
   fileExt,
   previewDatasetFile,
 } from '@/api/dataset'
+import { downloadFilesAsZip } from '@/api/files'
 import { toProxiedArtifactUrl } from '@/api/workflowOutputs'
 import { useMapPanel } from '@/components/map/context.js'
 import { t } from '@/i18n'
@@ -40,6 +41,7 @@ const { openMap } = useMapPanel()
 
 const previewingId = ref('')
 const downloadingId = ref('')
+const downloadingAll = ref(false)
 const preview = ref({
   open: false,
   kind: '',
@@ -58,6 +60,24 @@ const previewTableRows = computed(() => {
   if (preview.value.showAll || !preview.value.truncated) return rows
   return rows.slice(0, TABLE_PREVIEW_LIMIT)
 })
+
+const downloadableIds = computed(() => {
+  const ids = []
+  const seen = new Set()
+  for (const file of props.files || []) {
+    const candidates = [file?.id, file?.serverFile?.id, file?.fileId]
+    for (const raw of candidates) {
+      const id = String(raw || '').trim()
+      if (!/^\d+$/.test(id) || seen.has(id)) continue
+      seen.add(id)
+      ids.push(id)
+      break
+    }
+  }
+  return ids
+})
+
+const canDownloadAll = computed(() => downloadableIds.value.length > 0)
 
 function hasFileUrl(file) {
   return Boolean(file?.url || file?.sourceUrl || file?.fileUrl || file?.previewUrl)
@@ -232,12 +252,37 @@ async function onDownload(file) {
   }
 }
 
+async function onDownloadAll() {
+  if (downloadingAll.value || !canDownloadAll.value) return
+  downloadingAll.value = true
+  try {
+    const ticket = await downloadFilesAsZip(downloadableIds.value)
+    ElMessage.success(t('workflow.downloadAllOk', { n: ticket?.fileCount || downloadableIds.value.length }))
+  } catch (error) {
+    if (error?.message || error?.msg) ElMessage.error(error.message || error.msg)
+  } finally {
+    downloadingAll.value = false
+  }
+}
+
 onBeforeUnmount(closePreview)
 </script>
 
 <template>
   <div class="outputs">
-    <h3>{{ t('workflow.outputsTitle') }}</h3>
+    <header class="head">
+      <h3>{{ t('workflow.outputsTitle') }}</h3>
+      <button
+        v-if="canDownloadAll"
+        type="button"
+        class="download-all"
+        :disabled="downloadingAll"
+        @click="onDownloadAll"
+      >
+        <el-icon><Download /></el-icon>
+        {{ downloadingAll ? t('workflow.downloadingAll') : t('workflow.downloadAll') }}
+      </button>
+    </header>
     <ul v-if="files.length" class="files">
       <li v-for="file in files" :key="file.id || file.name">
         <div class="meta">
@@ -329,6 +374,13 @@ onBeforeUnmount(closePreview)
   gap: 8px;
 }
 
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 h3,
 p {
   margin: 0;
@@ -337,6 +389,27 @@ p {
 h3 {
   color: #f3fff8;
   font-size: 15px;
+}
+
+.download-all {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid rgba(140, 220, 175, 0.35);
+  border-radius: 8px;
+  color: #8cf0ae;
+  background: rgba(47, 191, 106, 0.12);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.download-all:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .files {

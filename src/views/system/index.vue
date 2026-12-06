@@ -9,6 +9,9 @@ import PermissionPanel from './components/PermissionPanel.vue'
 import ServicePanel from './components/ServicePanel.vue'
 import ResourcePanel from './components/ResourcePanel.vue'
 import SessionLogPanel from './components/SessionLogPanel.vue'
+import ConfigPanel from './components/ConfigPanel.vue'
+import QueuePanel from './components/QueuePanel.vue'
+import TaskPanel from './components/TaskPanel.vue'
 import { createServices } from './data.js'
 
 const active = ref('role')
@@ -54,6 +57,9 @@ function removeService(id) {
     />
     <ResourcePanel v-else-if="active === 'resource'" />
     <SessionLogPanel v-else-if="active === 'sessionLog'" />
+    <ConfigPanel v-else-if="active === 'config'" />
+    <QueuePanel v-else-if="active === 'queue'" />
+    <TaskPanel v-else-if="active === 'task'" />
   </div>
 </template>
 
@@ -61,18 +67,30 @@ function removeService(id) {
 .system {
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
-  height: calc(100vh - 104px);
-  min-height: 560px;
+  height: 100%;
+  min-height: 0;
+  max-height: 100%;
   overflow: hidden;
   border: 1px solid rgba(140, 220, 175, 0.2);
   border-radius: 16px;
   background: rgba(4, 20, 15, 0.72);
 }
 
+.system > :deep(.panel),
+.system > :deep(section.panel) {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  max-height: 100%;
+  overflow: hidden;
+}
+
 @media (max-width: 800px) {
   .system {
     grid-template-columns: 1fr;
     height: auto;
+    max-height: none;
+    overflow: visible;
   }
 }
 </style>

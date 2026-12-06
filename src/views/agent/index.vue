@@ -872,7 +872,8 @@ onMounted(async () => {
 .workbench {
   display: grid;
   grid-template-columns: 292px minmax(0, 1fr);
-  height: calc(100vh - 104px);
+  height: 100%;
+  min-height: 0;
   min-height: 560px;
   overflow: hidden;
   border: 1px solid rgba(140, 220, 175, 0.2);

@@ -125,6 +125,48 @@ export async function registerQueuedTask({
   return { ...task, id: taskId }
 }
 
+const TASK_STATUSES = ['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED']
+
+/** 文档 11.2：本人任务分页 GET /api/tasks */
+export function fetchTasks(params = {}) {
+  const query = {
+    page: params.page || 1,
+    pageSize: params.pageSize || 10,
+  }
+  const status = String(params.status || '').trim().toUpperCase()
+  if (status && TASK_STATUSES.includes(status)) query.status = status
+  const projectId = asId(params.projectId)
+  if (projectId) query.projectId = projectId
+  return request.get('/tasks', { params: query })
+}
+
+/** 文档 11.2：管理员全局任务分页 GET /api/admin/tasks（不支持 projectId） */
+export function fetchAdminTasks(params = {}) {
+  const query = {
+    page: params.page || 1,
+    pageSize: params.pageSize || 10,
+  }
+  const status = String(params.status || '').trim().toUpperCase()
+  if (status && TASK_STATUSES.includes(status)) query.status = status
+  return request.get('/admin/tasks', { params: query })
+}
+
+/** 文档 11.2：本人任务详情 GET /api/tasks/{id} */
+export function fetchTaskDetail(id) {
+  const taskId = asId(id)
+  if (!taskId) return Promise.reject(new Error('缺少 taskId'))
+  return request.get(`/tasks/${encodeURIComponent(taskId)}`)
+}
+
+/** 文档 11.2：取消本人任务 POST /api/tasks/{id}/cancel，无请求体 */
+export function cancelTask(id) {
+  const taskId = asId(id)
+  if (!taskId) return Promise.reject(new Error('缺少 taskId'))
+  return request.post(`/tasks/${encodeURIComponent(taskId)}/cancel`)
+}
+
+export { TASK_STATUSES }
+
 function normalizeFilePathList(filePaths) {
   if (filePaths == null || filePaths === '') return []
   const list = typeof filePaths === 'string' ? [filePaths] : Array.from(filePaths)

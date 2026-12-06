@@ -11,6 +11,8 @@ const cover = ref(false)
 const fitLayerId = ref('')
 
 const mapOpen = computed(() => layers.value.length > 0)
+/** 系统管理等自管高度的页面：外层不滚动，避免右侧出现整页滚动条 */
+const fillMain = computed(() => ['system', 'agent', 'data'].includes(String(route.name || '')))
 
 function layerDupeKey(item) {
   if (item?.wmsUrl) return `wms:${item.wmsUrl}`
@@ -105,7 +107,7 @@ watch(() => route.path, closeMap)
   <div class="layout">
     <AppHead />
     <div class="body">
-      <main class="main">
+      <main class="main" :class="{ 'is-fill': fillMain }">
         <router-view />
       </main>
       <MapPanel
@@ -150,6 +152,17 @@ watch(() => route.path, closeMap)
   background:
     radial-gradient(90% 50% at 12% 0%, rgba(40, 140, 90, 0.22), transparent 46%),
     #04140f;
+}
+
+.main.is-fill {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.main.is-fill > * {
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .main :deep(.el-card) {

@@ -16,6 +16,9 @@ const items = [
   { id: 'service', key: 'system.service' },
   { id: 'resource', key: 'system.resource' },
   { id: 'sessionLog', key: 'system.sessionLog' },
+  { id: 'config', key: 'system.config' },
+  { id: 'queue', key: 'system.queue' },
+  { id: 'task', key: 'system.task' },
 ]
 </script>
 
@@ -38,10 +41,13 @@ const items = [
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-height: 0;
+  height: 100%;
   padding: 16px 14px;
   overflow: auto;
   border-right: 1px solid rgba(140, 220, 175, 0.16);
   background: rgba(3, 22, 16, 0.72);
+  scrollbar-width: thin;
 }
 
 button {
