@@ -224,6 +224,7 @@ const WORKFLOW_OUTPUT_KEYS = [
   'id',
   'name',
   'originalName',
+  'filename',
   'ext',
   'nodeId',
   'nodeName',
@@ -245,6 +246,17 @@ const WORKFLOW_OUTPUT_KEYS = [
   'uploadOk',
   'error',
   'serverFile',
+  'fileType',
+  'entryType',
+  'folderId',
+  'relatedFileId',
+  'attribute',
+  'dates',
+  'successCount',
+  'failureCount',
+  'presentation',
+  'absolutePath',
+  'rootAbsolutePath',
 ]
 
 function pickWorkflowOutputFile(file, importHit = null) {

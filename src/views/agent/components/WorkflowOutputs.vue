@@ -9,7 +9,12 @@ import {
   fileExt,
   previewDatasetFile,
 } from '@/api/dataset'
-import { downloadFilesAsZip } from '@/api/files'
+import {
+  downloadFolderAsZip,
+  downloadFilesAsZip,
+  fetchAllFolderChildren,
+  fetchFileById,
+} from '@/api/files'
 import { toProxiedArtifactUrl } from '@/api/workflowOutputs'
 import { useMapPanel } from '@/components/map/context.js'
 import { t } from '@/i18n'
@@ -20,6 +25,104 @@ function isGeoJsonFile(file) {
   // 名称或路径带 .geojson 时也按矢量预览（避免入库后 ext 异常）
   const name = String(file?.originalName || file?.name || file?.relativePath || '').toLowerCase()
   return name.endsWith('.geojson')
+}
+
+function isPlotPhotoFolder(file) {
+  const fileType = String(file?.fileType || '').trim().toLowerCase()
+  if (fileType === 'plotphotoset') return true
+  if (String(file?.entryType || '').toUpperCase() === 'FOLDER') return true
+  if (file?.folderId) return true
+  const kind = String(file?.presentation?.kind || '').toLowerCase()
+  if (kind === 'gallery') return true
+  const name = String(file?.filename || file?.originalName || file?.name || '')
+    .toLowerCase()
+    .split(/[/\\]/)
+    .pop()
+  // 兼容旧会话：落库时曾丢掉 fileType，仍按 photo-index.json 识别
+  return name === 'photo-index.json' || name.startsWith('photo-index.')
+}
+
+function stripFileExt(name) {
+  const text = String(name || '').trim()
+  if (!text) return ''
+  const base = text.split(/[/\\]/).pop() || text
+  return base.replace(/\.[^.]+$/, '') || base
+}
+
+function fileDisplayName(file) {
+  if (isPlotPhotoFolder(file)) {
+    return stripFileExt(file.filename || file.originalName || file.name)
+  }
+  return file.presentation?.title || file.originalName || file.name
+}
+
+function folderDownloadId(file) {
+  const candidates = [file?.folderId, file?.relatedFileId, file?.id]
+  for (const raw of candidates) {
+    const id = String(raw || '').trim()
+    if (/^\d+$/.test(id)) return id
+  }
+  return ''
+}
+
+function resolveNumericFileId(file) {
+  const candidates = [file?.id, file?.serverFile?.id, file?.fileId]
+  for (const raw of candidates) {
+    const id = String(raw || '').trim()
+    if (/^\d+$/.test(id)) return id
+  }
+  return ''
+}
+
+/**
+ * 点预览前：
+ * 1) GET /api/files/{id} → 读取 attribute、relatedFileId
+ * 2) 有 relatedFileId 时分页拉全 GET /api/files/{folderId}/children（每页 100）
+ */
+async function fetchFileDetailBeforePreview(file) {
+  const fileId = resolveNumericFileId(file)
+  if (!fileId) {
+    console.warn('[files/{id}] 预览前缺少 fileId', {
+      name: file?.name,
+      id: file?.id || null,
+    })
+    return { detail: null, childrenRecords: [] }
+  }
+  let detail = null
+  let childrenRecords = []
+  try {
+    detail = await fetchFileById(fileId)
+    const attribute = detail?.attribute ?? null
+    const relatedFileId =
+      detail?.relatedFileId != null ? String(detail.relatedFileId).trim() : ''
+    console.log('[files/{id}] 预览前结果', {
+      fileId,
+      name: file?.name || file?.originalName || null,
+      attribute,
+      relatedFileId: relatedFileId || null,
+      entryType: detail?.entryType ?? null,
+      data: detail,
+    })
+
+    if (/^\d+$/.test(relatedFileId)) {
+      try {
+        childrenRecords = await fetchAllFolderChildren(relatedFileId, { pageSize: 100 })
+        console.log('[files/{folderId}/children] 结果', {
+          folderId: relatedFileId,
+          attribute,
+          count: childrenRecords.length,
+          records: childrenRecords,
+        })
+      } catch (error) {
+        console.warn('[files/{folderId}/children] 失败', { folderId: relatedFileId, error })
+      }
+    } else {
+      console.log('[files/{folderId}/children] 跳过：relatedFileId 为空', { fileId })
+    }
+  } catch (error) {
+    console.warn('[files/{id}] 预览前失败', { fileId, error })
+  }
+  return { detail, childrenRecords }
 }
 
 async function fetchJsonWithAuth(url) {
@@ -65,6 +168,8 @@ const downloadableIds = computed(() => {
   const ids = []
   const seen = new Set()
   for (const file of props.files || []) {
+    // 文件夹不能作为 ZIP 项，下载全部时跳过
+    if (isPlotPhotoFolder(file)) continue
     const candidates = [file?.id, file?.serverFile?.id, file?.fileId]
     for (const raw of candidates) {
       const id = String(raw || '').trim()
@@ -83,6 +188,11 @@ function hasFileUrl(file) {
   return Boolean(file?.url || file?.sourceUrl || file?.fileUrl || file?.previewUrl)
 }
 
+function canDownloadFile(file) {
+  if (isPlotPhotoFolder(file)) return Boolean(folderDownloadId(file) || hasFileUrl(file))
+  return hasFileUrl(file)
+}
+
 function fileWmsUrl(file) {
   if (file?.wmsUrl) return String(file.wmsUrl)
   const server = file?.serverFile
@@ -96,14 +206,34 @@ function canOpenOnMap(file) {
   return Boolean(fileWmsUrl(file) || file?.mapUrl || file?.serverFile?.mapUrl)
 }
 
+function publishStatusOf(file) {
+  return String(file?.publishStatus || file?.serverFile?.publishStatus || '').toUpperCase()
+}
+
+/** 入库 ZIP（含 SHP）地图发布成功后，按 SHP 地图服务展示与预览 */
+function isPublishedShpMap(file) {
+  if (publishStatusOf(file) !== 'SUCCESS') return false
+  if (!canOpenOnMap(file)) return false
+  const ext = fileExt(file)
+  if (ext === 'zip' || ext === 'shp') return true
+  const name = String(file?.originalName || file?.name || file?.relativePath || '').toLowerCase()
+  return name.endsWith('.zip') || name.endsWith('.shp')
+}
+
 function isRasterMapExt(file) {
   return ['tif', 'tiff', 'geotiff'].includes(fileExt(file))
 }
 
 function fileBadge(file) {
+  if (isPlotPhotoFolder(file)) return '文件夹'
+  if (isPublishedShpMap(file)) return 'SHP'
   const ext = fileExt(file)
   if (ext) return ext.toUpperCase()
   return hasFileUrl(file) ? 'FILE' : 'VAL'
+}
+
+function showPreviewButton(file) {
+  return !isPlotPhotoFolder(file)
 }
 
 /** 预览/下载统一走代理地址；数据集鉴权地址保持原样 */
@@ -142,7 +272,7 @@ function togglePreviewAll() {
 }
 
 /** GeoJSON：保持原模式，拉取 JSON 后矢量绘制到地图（不走 WMS） */
-async function previewGeoJsonOnMap(file) {
+async function previewGeoJsonOnMap(file, { attribute = null, childrenRecords = [] } = {}) {
   const artifactUrl = toProxiedArtifactUrl(file.sourceUrl || file.url || '')
   const datasetUrl = [file.previewUrl, file.fileUrl, file.serverFile?.previewUrl, file.serverFile?.fileUrl]
     .map((item) => String(item || '').trim())
@@ -168,18 +298,26 @@ async function previewGeoJsonOnMap(file) {
     geojson: data,
     mapUrl: '',
     wmsUrl: '',
+    // 点击要素时：attribute + name.jpg 匹配 children.relativePath 文件名
+    photoMatch: {
+      attribute: attribute ?? file.attribute ?? null,
+      children: Array.isArray(childrenRecords) ? childrenRecords : [],
+    },
   })
 }
 
-/** TIF 等栅格：与数据管理「加载到地图」相同，走 GeoServer WMS / mapUrl */
-function previewRasterOnMap(file) {
+/** TIF / 已发布 SHP ZIP：与数据管理「加载到地图」相同，走 GeoServer WMS / mapUrl */
+function previewRasterOnMap(file, { ext } = {}) {
   if (!canOpenOnMap(file)) {
     ElMessage.warning(t('workflow.previewUnsupported'))
     return
   }
+  const displayExt = String(
+    ext || (isPublishedShpMap(file) ? 'SHP' : file.ext || file.serverFile?.ext || 'TIF'),
+  ).toUpperCase()
   openMap({
     fileName: file.originalName || file.name || String(file.id),
-    ext: String(file.ext || file.serverFile?.ext || 'TIF').toUpperCase(),
+    ext: displayExt,
     mapUrl: file.mapUrl || file.serverFile?.mapUrl || '',
     wmsUrl: fileWmsUrl(file),
     geojson: null,
@@ -187,14 +325,31 @@ function previewRasterOnMap(file) {
 }
 
 async function onPreview(file) {
-  if (previewingId.value || !hasFileUrl(file)) return
+  if (isPlotPhotoFolder(file)) return
+  // 已发布地图服务可仅凭 mapUrl 预览，不强制要求 download URL
+  if (previewingId.value || (!hasFileUrl(file) && !isPublishedShpMap(file))) return
   previewingId.value = String(file.id || file.name)
   try {
     closePreview()
+    // 点预览前：files/{id} → 读 attribute/relatedFileId → 拉全 children
+    const { detail, childrenRecords } = await fetchFileDetailBeforePreview(file)
+    if (detail) {
+      if (detail.attribute != null) file.attribute = detail.attribute
+      if (detail.relatedFileId != null) file.relatedFileId = String(detail.relatedFileId)
+      if (detail.mapUrl) file.mapUrl = detail.mapUrl
+      if (detail.wmsUrl) file.wmsUrl = detail.wmsUrl
+      if (detail.publishStatus) file.publishStatus = detail.publishStatus
+    }
     const ext = fileExt(file)
-    // geojson 始终矢量上图；tif 才走 WMS
-    if (isGeoJsonFile(file)) {
-      await previewGeoJsonOnMap(file)
+    if (isGeoJsonFile(file) || String(file?.fileType || '').toLowerCase() === 'plotboundary') {
+      await previewGeoJsonOnMap(file, {
+        attribute: detail?.attribute ?? file.attribute ?? null,
+        childrenRecords,
+      })
+      return
+    }
+    if (isPublishedShpMap(file)) {
+      previewRasterOnMap(file, { ext: 'SHP' })
       return
     }
     if (isRasterMapExt(file)) {
@@ -227,9 +382,18 @@ async function onPreview(file) {
 }
 
 async function onDownload(file) {
-  if (downloadingId.value || !hasFileUrl(file)) return
+  if (downloadingId.value || !canDownloadFile(file)) return
   downloadingId.value = String(file.id || file.name)
   try {
+    if (isPlotPhotoFolder(file)) {
+      const folderId = folderDownloadId(file)
+      if (folderId) {
+        await downloadFolderAsZip(folderId)
+        return
+      }
+      // 无 folderId 时退回原路径单文件下载（旧数据）
+      if (!hasFileUrl(file)) throw new Error('文件夹尚未入库，暂不可下载')
+    }
     if (file.fileUrl && String(file.fileUrl).startsWith('/api/')) {
       await downloadDatasetFile(file)
       return
@@ -284,15 +448,21 @@ onBeforeUnmount(closePreview)
       </button>
     </header>
     <ul v-if="files.length" class="files">
-      <li v-for="file in files" :key="file.id || file.name">
+      <li v-for="file in files" :key="file.id || file.name" :class="{ folder: isPlotPhotoFolder(file) }">
         <div class="meta">
-          <em>{{ fileBadge(file) }}</em>
+          <em :class="{ dir: isPlotPhotoFolder(file) }">{{ fileBadge(file) }}</em>
           <div class="text">
-            <strong>{{ file.presentation?.title || file.originalName || file.name }}</strong>
-            <small v-if="file.originalName && file.presentation?.title">{{ file.originalName }}</small>
-            <small v-else-if="file.nodeName">{{ t('workflow.outputFrom', { name: file.nodeName }) }}</small>
+            <strong>{{ fileDisplayName(file) }}</strong>
             <small
-              v-if="!hasFileUrl(file) && (file.value || file.display)"
+              v-if="!isPlotPhotoFolder(file) && file.originalName && file.presentation?.title"
+            >
+              {{ file.originalName }}
+            </small>
+            <small v-else-if="!isPlotPhotoFolder(file) && file.nodeName">
+              {{ t('workflow.outputFrom', { name: file.nodeName }) }}
+            </small>
+            <small
+              v-if="!isPlotPhotoFolder(file) && !hasFileUrl(file) && (file.value || file.display)"
               class="value"
               :title="file.value || file.display"
             >
@@ -300,8 +470,9 @@ onBeforeUnmount(closePreview)
             </small>
           </div>
         </div>
-        <div v-if="hasFileUrl(file)" class="ops">
+        <div v-if="canDownloadFile(file) || isPlotPhotoFolder(file) || isPublishedShpMap(file)" class="ops">
           <button
+            v-if="showPreviewButton(file)"
             type="button"
             class="preview"
             :disabled="previewingId === String(file.id || file.name)"
@@ -312,7 +483,7 @@ onBeforeUnmount(closePreview)
           <button
             type="button"
             class="download"
-            :disabled="downloadingId === String(file.id || file.name)"
+            :disabled="downloadingId === String(file.id || file.name) || !canDownloadFile(file)"
             @click="onDownload(file)"
           >
             <el-icon><Download /></el-icon>{{ t('data.download') }}
@@ -450,6 +621,16 @@ h3 {
   font-weight: 700;
   letter-spacing: 0.04em;
   text-align: center;
+}
+
+.meta em.dir {
+  min-width: 56px;
+  color: #042117;
+  background: linear-gradient(90deg, #8cf0ae, #2fbf6a);
+}
+
+.files li.folder {
+  border-color: rgba(140, 220, 175, 0.28);
 }
 
 .text {

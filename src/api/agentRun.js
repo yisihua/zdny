@@ -110,13 +110,27 @@ export async function fetchAgentRunSnapshot(eventId, { signal } = {}) {
 
 /**
  * 触发算法执行：优先 POST workflowTask.startUrl（SSE）
- * body: { taskId, recalculate? }，解析逻辑不变
+ * body: { taskId, inputs?, algorithm?, recalculate? }，解析逻辑不变
  */
-export async function streamAgentRun({ taskId, recalculate, startUrl, signal, onEvent }) {
+export async function streamAgentRun({
+  taskId,
+  recalculate,
+  inputs,
+  algorithm,
+  startUrl,
+  signal,
+  onEvent,
+}) {
   if (!taskId) throw new Error('缺少 taskId')
 
   const url = resolveRunUrl(startUrl)
   const bodyPayload = { taskId: String(taskId) }
+  if (inputs && typeof inputs === 'object' && !Array.isArray(inputs)) {
+    bodyPayload.inputs = inputs
+  }
+  if (algorithm && typeof algorithm === 'object') {
+    bodyPayload.algorithm = algorithm
+  }
   if (recalculate != null && recalculate !== '') {
     bodyPayload.recalculate = String(recalculate)
   }

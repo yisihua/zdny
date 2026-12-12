@@ -1,5 +1,5 @@
 // import { importDatasetByFilePaths } from './dataset' // 暂屏蔽：改走任务产物登记 17.3
-import { registerTaskOutputs } from './task'
+import { registerTaskOutputFolders, registerTaskOutputs } from './task'
 import request from './request'
 
 /** 工作流运行产物默认入库的数据集 ID */
@@ -201,11 +201,110 @@ function normalizeOutItem(node, item, index = 0) {
     fileUrl: '',
     sourceUrl: url,
     absolutePath,
+    rootAbsolutePath: String(item.rootAbsolutePath || '').trim(),
     presentation: item.presentation || null,
     dataType: item.dataType || '',
     module: item.module || '',
+    fileType: item.fileType || '',
+    attribute: item.attribute || '',
+    dates: item.dates ?? null,
     operation: item.operation || '',
     registrationKey: item.registrationKey || '',
+  }
+}
+
+function isPlotPhotoSet(output) {
+  return String(output?.fileType || '').trim().toLowerCase() === 'plotphotoset'
+}
+
+function isGeoJsonOutput(output) {
+  const fileType = String(output?.fileType || '').toLowerCase()
+  if (fileType.includes('geojson')) return true
+  const ext = String(output?.ext || '').toLowerCase().replace(/^\./, '')
+  if (ext === 'geojson') return true
+  const kind = String(output?.presentation?.kind || '').toLowerCase()
+  if (kind === 'geojson') return true
+  const name = String(
+    output?.filename ||
+      output?.name ||
+      output?.originalName ||
+      output?.absolutePath ||
+      output?.url ||
+      output?.storageKey ||
+      '',
+  )
+    .toLowerCase()
+    .split('?')[0]
+  return name.endsWith('.geojson') || name.includes('.geojson')
+}
+
+/** 同任务已有 plotPhotoSet 时，plotBoundary / geojson 需关联 folderId，并把 folder.dates 写入 attribute */
+function shouldLinkToFolder(output, hasFolderForTask) {
+  if (!hasFolderForTask || isPlotPhotoSet(output)) return false
+  const fileType = String(output?.fileType || '').trim().toLowerCase()
+  // openapi：裁图边界为 plotBoundary，与 plotPhotoSet 同批 pendingPublications
+  if (fileType === 'plotboundary' || fileType === 'plotboundaryarchive') return true
+  if (isGeoJsonOutput(output)) return true
+  if (output?.dates != null && output.dates !== '') return true
+  if (output?.date != null && output.date !== '') return true
+  return false
+}
+
+/** plotPhotoSet 文件夹导入路径：优先 rootAbsolutePath */
+function folderImportPath(output) {
+  return String(output?.rootAbsolutePath || output?.absolutePath || output?.url || '').trim()
+}
+
+/** 从输出对象里尽量取出 dates（常见挂在 plotPhotoSet 上） */
+function pickDatesValue(output) {
+  if (!output || typeof output !== 'object') return null
+  const candidates = [
+    output.dates,
+    output.date,
+    output.Dates,
+    output.dateList,
+    output.captureDates,
+    output.photoDates,
+    output.attribute,
+    output.metadata?.dates,
+    output.metadata?.date,
+    output.presentation?.dates,
+    output.presentation?.date,
+  ]
+  for (const value of candidates) {
+    if (value == null || value === '') continue
+    // attribute 若已是标题文案而非日期，后面再过滤
+    return value
+  }
+  return null
+}
+
+/** attribute 存 dates：字符串原样，对象 JSON 序列化 */
+function formatDatesAttribute(output, { allowPlainAttribute = false } = {}) {
+  let dates = pickDatesValue(output)
+  // plotPhotoSet 的 attribute 常被写成标题，默认不把纯中文标题当 dates
+  if (
+    !allowPlainAttribute &&
+    dates != null &&
+    dates === output?.attribute &&
+    typeof dates === 'string' &&
+    !/\d{4}/.test(dates) &&
+    !dates.includes('{') &&
+    !dates.includes('[')
+  ) {
+    dates =
+      output?.dates ??
+      output?.date ??
+      output?.metadata?.dates ??
+      output?.presentation?.dates ??
+      null
+  }
+  if (dates == null || dates === '') return ''
+  if (typeof dates === 'string') return dates.slice(0, 65536)
+  try {
+    return JSON.stringify(dates).slice(0, 65536)
+  } catch {
+    return String(dates).slice(0, 65536)
   }
 }
 
@@ -287,9 +386,14 @@ export function collectPendingPublicationOuts(pendingList) {
       list.push({
         ...normalized,
         absolutePath: String(output?.absolutePath || normalized.absolutePath || ''),
+        rootAbsolutePath: String(
+          output?.rootAbsolutePath || normalized.rootAbsolutePath || '',
+        ),
         url: output?.absolutePath || normalized.url,
         sourceUrl: output?.absolutePath || normalized.sourceUrl,
         presentation: output?.presentation || normalized.presentation,
+        fileType: output?.fileType || normalized.fileType || '',
+        dates: output?.dates ?? normalized.dates ?? null,
       })
     })
   })
@@ -304,6 +408,7 @@ function baseName(pathOrName) {
 }
 
 function outImportPath(out) {
+  if (isPlotPhotoSet(out)) return folderImportPath(out)
   if (out?.absolutePath) return String(out.absolutePath)
   if (out?.url) return toImportFilePath(out.url)
   if (out?.sourceUrl) return toImportFilePath(out.sourceUrl)
@@ -339,6 +444,7 @@ export function applyImportResult(out, matched) {
     id: matched.id != null ? String(matched.id) : out.id,
     originalName: matched.originalName || out.originalName,
     name: matched.originalName || out.name,
+    filename: out.filename || matched.originalName || out.name,
     ext: String(matched.ext || out.ext || '').toLowerCase().replace(/^\./, ''),
     sourceUrl: out.sourceUrl || toImportFilePath(out.url),
     previewUrl: matched.previewUrl || '',
@@ -352,6 +458,15 @@ export function applyImportResult(out, matched) {
     revision: matched.revision ?? null,
     datasetId: matched.datasetId != null ? String(matched.datasetId) : '',
     projectId: matched.projectId != null ? String(matched.projectId) : '',
+    relatedFileId:
+      matched.relatedFileId != null
+        ? String(matched.relatedFileId)
+        : out.relatedFileId != null
+          ? String(out.relatedFileId)
+          : '',
+    attribute: matched.attribute ?? out.attribute ?? '',
+    dates: out.dates ?? null,
+    fileType: out.fileType || matched.fileType || '',
     serverFile: matched,
     uploadOk: true,
     error: '',
@@ -418,49 +533,201 @@ function dropFilePathsByRevision(filePaths, revisions) {
   return filePaths.filter((_, index) => !remove.has(index))
 }
 
+function buildFolderBatch({ pub, output, index, algorithm, taskId }) {
+  const path = folderImportPath(output)
+  if (!path) return null
+  const resolvedTaskId = String(pub?.taskId || taskId || '')
+  if (!resolvedTaskId) return null
+  const item = normalizeOutItem(
+    {
+      id: pub?.nodeId || '',
+      name: output?.presentation?.title || output?.name || pub?.operation || '',
+    },
+    {
+      ...output,
+      rootAbsolutePath: path,
+      absolutePath: output?.absolutePath || path,
+      url: path,
+      filename: output?.filename || output?.name,
+      fileType: 'plotPhotoSet',
+      entryType: 'FOLDER',
+    },
+    index,
+  )
+  if (!item) return null
+  const datesAttr = formatDatesAttribute(output)
+  const filename = String(output?.filename || output?.name || item.name || '').trim()
+  return {
+    kind: 'folder',
+    taskId: resolvedTaskId,
+    folderPath: path,
+    // 文件夹自身 attribute 仍可用标题；dates 单独保留给后续 geojson
+    attribute: String(
+      output?.attribute || output?.presentation?.title || output?.name || pub?.operation || '',
+    ).slice(0, 65536),
+    dates: pickDatesValue(output),
+    datesAttribute: datesAttr,
+    name: String(
+      output?.name || output?.presentation?.title || pub?.operation || algorithm?.name || '任务产物',
+    ).slice(0, 256),
+    dataType: String(output?.dataType || 'PHENOTYPE').trim(),
+    module: String(output?.module || 'rgb-phenotype').trim(),
+    businessType: output?.businessType || 'algorithm-result',
+    metadata: output?.metadata && typeof output.metadata === 'object' ? output.metadata : undefined,
+    filePaths: [path],
+    items: [
+      {
+        ...item,
+        fileType: 'plotPhotoSet',
+        entryType: 'FOLDER',
+        filename,
+        originalName: filename || item.originalName,
+        name: filename || item.name,
+        ext: '',
+        value: '',
+        display: '',
+      },
+    ],
+  }
+}
+
+function pushFileBatch({ batches, groups, pub, output, index, algorithm, taskId, linkFolder }) {
+  const path = String(output?.absolutePath || output?.url || '').trim()
+  if (!path) return
+  const resolvedTaskId = String(pub?.taskId || taskId || '')
+  if (!resolvedTaskId) return
+
+  const item = normalizeOutItem(
+    {
+      id: pub?.nodeId || '',
+      name: output?.presentation?.title || output?.name || pub?.operation || '',
+    },
+    {
+      ...output,
+      url: path,
+      filename: output?.filename || output?.name,
+    },
+    index,
+  )
+  if (!item) return
+
+  // 关联文件夹的 geojson：单独一批；attribute 优先自身 dates，否则回退同任务 folder.dates
+  if (linkFolder) {
+    const attribute = formatDatesAttribute(output) || formatDatesAttribute(item)
+    batches.push({
+      kind: 'files',
+      linkFolder: true,
+      taskId: resolvedTaskId,
+      name: String(
+        output?.name || output?.presentation?.title || pub?.operation || algorithm?.name || '任务产物',
+      ).slice(0, 256),
+      dataType: String(output?.dataType || 'PHENOTYPE').trim(),
+      module: String(output?.module || 'rgb-phenotype').trim(),
+      attribute,
+      dates: pickDatesValue(output) ?? pickDatesValue(item),
+      filePaths: [path],
+      items: [{ ...item, dates: pickDatesValue(output) ?? item.dates ?? null }],
+    })
+    return
+  }
+
+  const dataType = String(output?.dataType || 'PHENOTYPE').trim()
+  const module = String(output?.module || 'rgb-phenotype').trim()
+  const key = `${resolvedTaskId}::${dataType}::${module}`
+  if (!groups.has(key)) {
+    groups.set(key, {
+      kind: 'files',
+      linkFolder: false,
+      taskId: resolvedTaskId,
+      name: String(
+        output?.name || output?.presentation?.title || pub?.operation || algorithm?.name || '任务产物',
+      ).slice(0, 256),
+      dataType,
+      module,
+      filePaths: [],
+      items: [],
+    })
+  }
+  const batch = groups.get(key)
+  batch.filePaths.push(path)
+  batch.items.push(item)
+}
+
 function buildTaskOutputBatches({ algorithm, pendingPublications, taskId }) {
   const pubs = normalizePendingPublications(pendingPublications)
   const batches = []
 
   if (pubs.length) {
+    // 跨 pendingPublications：同一 taskId 只要出现过 plotPhotoSet，其它 geojson 都要挂 folderId
+    const folderTaskIds = new Set()
+    const folderDatesByTask = new Map()
     pubs.forEach((pub) => {
       const outputs = Array.isArray(pub?.outputs) ? pub.outputs : []
-      const groups = new Map()
-      outputs.forEach((output, index) => {
-        const path = String(output?.absolutePath || output?.url || '').trim()
-        if (!path) return
-        const dataType = String(output?.dataType || 'PHENOTYPE').trim()
-        const module = String(output?.module || 'rgb-phenotype').trim()
-        const key = `${dataType}::${module}`
-        if (!groups.has(key)) {
-          groups.set(key, {
-            taskId: String(pub?.taskId || taskId || ''),
-            name: String(
-              output?.name || output?.presentation?.title || pub?.operation || algorithm?.name || '任务产物',
-            ).slice(0, 256),
-            dataType,
-            module,
-            filePaths: [],
-            items: [],
-          })
+      const resolvedTaskId = String(pub?.taskId || taskId || '')
+      if (!resolvedTaskId) return
+      const pubDates = pickDatesValue(pub)
+      if (pubDates != null && pubDates !== '' && !folderDatesByTask.has(resolvedTaskId)) {
+        folderDatesByTask.set(resolvedTaskId, pubDates)
+      }
+      outputs.forEach((item) => {
+        if (!isPlotPhotoSet(item) || !folderImportPath(item)) return
+        folderTaskIds.add(resolvedTaskId)
+        const dates = pickDatesValue(item) ?? pubDates
+        console.log('[workflow-outputs] plotPhotoSet fields', {
+          taskId: resolvedTaskId,
+          keys: Object.keys(item || {}),
+          pubKeys: Object.keys(pub || {}),
+          dates,
+          attribute: item?.attribute ?? null,
+          rootAbsolutePath: item?.rootAbsolutePath || null,
+        })
+        if (dates != null && dates !== '' && !folderDatesByTask.has(resolvedTaskId)) {
+          folderDatesByTask.set(resolvedTaskId, dates)
         }
-        const batch = groups.get(key)
-        batch.filePaths.push(path)
-        batch.items.push(
-          normalizeOutItem(
-            {
-              id: pub?.nodeId || '',
-              name: output?.presentation?.title || output?.name || pub?.operation || '',
-            },
-            {
-              ...output,
-              url: path,
-              filename: output?.filename || output?.name,
-            },
-            index,
-          ),
-        )
       })
+    })
+
+    pubs.forEach((pub) => {
+      const outputs = Array.isArray(pub?.outputs) ? pub.outputs : []
+      const resolvedTaskId = String(pub?.taskId || taskId || '')
+      const hasFolderForTask = folderTaskIds.has(resolvedTaskId)
+      const groups = new Map()
+
+      outputs.forEach((output, index) => {
+        if (isPlotPhotoSet(output)) {
+          const folderBatch = buildFolderBatch({ pub, output, index, algorithm, taskId })
+          if (folderBatch) batches.push(folderBatch)
+          return
+        }
+        const linkFolder = shouldLinkToFolder(output, hasFolderForTask)
+        const folderDates = folderDatesByTask.get(resolvedTaskId)
+        // geojson 自身无 dates 时，预先带上同任务 plotPhotoSet 的 dates
+        const outputWithDates =
+          linkFolder && pickDatesValue(output) == null && folderDates != null
+            ? { ...output, dates: folderDates }
+            : output
+        console.log('[workflow-outputs] file batch decide', {
+          taskId: resolvedTaskId,
+          filename: output?.filename || output?.name,
+          fileType: output?.fileType || '',
+          hasFolderForTask,
+          isGeoJson: isGeoJsonOutput(output),
+          linkFolder,
+          dates: pickDatesValue(outputWithDates),
+          path: String(output?.absolutePath || output?.url || '').slice(0, 120),
+        })
+        pushFileBatch({
+          batches,
+          groups,
+          pub,
+          output: outputWithDates,
+          index,
+          algorithm,
+          taskId,
+          linkFolder,
+        })
+      })
+
       groups.forEach((batch) => {
         batch.items = batch.items.filter(Boolean)
         if (batch.taskId && batch.filePaths.length) batches.push(batch)
@@ -471,22 +738,95 @@ function buildTaskOutputBatches({ algorithm, pendingPublications, taskId }) {
 
   const listed = collectAlgorithmOuts(algorithm).filter((item) => outImportPath(item))
   if (!listed.length || !taskId) return []
-  return [
-    {
-      taskId: String(taskId),
-      name: String(algorithm?.name || listed[0]?.name || '任务产物').slice(0, 256),
-      dataType: String(listed[0]?.dataType || 'PHENOTYPE'),
-      module: String(listed[0]?.module || 'rgb-phenotype'),
-      filePaths: listed.map((item) => outImportPath(item)).filter(Boolean),
-      items: listed,
-    },
-  ]
+
+  const folderItems = listed.filter((item) => isPlotPhotoSet(item))
+  const fileItems = listed.filter((item) => !isPlotPhotoSet(item))
+  const hasFolder = folderItems.length > 0
+  const result = []
+  const groups = new Map()
+
+  folderItems.forEach((item, index) => {
+    const folderBatch = buildFolderBatch({
+      pub: { taskId, outputs: [] },
+      output: item,
+      index,
+      algorithm,
+      taskId,
+    })
+    if (folderBatch) result.push(folderBatch)
+  })
+
+  fileItems.forEach((item, index) => {
+    pushFileBatch({
+      batches: result,
+      groups,
+      pub: { taskId, outputs: [] },
+      output: item,
+      index,
+      algorithm,
+      taskId,
+      linkFolder: shouldLinkToFolder(item, hasFolder),
+    })
+  })
+
+  groups.forEach((batch) => {
+    batch.items = batch.items.filter(Boolean)
+    if (batch.taskId && batch.filePaths.length) result.push(batch)
+  })
+  return result
+}
+
+function resolveLinkedFolder(folderRegistry, batch) {
+  if (!batch?.linkFolder || !batch.taskId) return null
+  const typedKey = `${batch.taskId}::${batch.dataType}::${batch.module}`
+  return folderRegistry.get(typedKey) || folderRegistry.get(batch.taskId) || null
+}
+
+function applyFolderImportResult(out, result) {
+  if (!result || typeof result !== 'object') {
+    return {
+      ...out,
+      uploadOk: false,
+      error: out.error || '文件夹导入未返回结果',
+    }
+  }
+  const folderId = result.folderId != null ? String(result.folderId) : ''
+  const successCount = result.successCount != null ? String(result.successCount) : ''
+  const failureCount = result.failureCount != null ? String(result.failureCount) : ''
+  const filename = String(out.filename || out.originalName || out.name || '').trim()
+  return {
+    ...out,
+    id: folderId || out.id,
+    entryType: 'FOLDER',
+    fileType: out.fileType || 'plotPhotoSet',
+    folderId,
+    relatedFileId: folderId,
+    filename,
+    originalName: filename || out.originalName,
+    name: filename || out.name,
+    successCount,
+    failureCount,
+    failuresTruncated: Boolean(result.failuresTruncated),
+    failures: Array.isArray(result.failures) ? result.failures : [],
+    failureReportUrl: result.failureReportUrl || '',
+    uploadOk: Boolean(folderId),
+    error: folderId ? '' : '文件夹导入失败',
+    // 按文件夹展示：不暴露 json 路径 / 技术字段
+    fileUrl: '',
+    previewUrl: '',
+    url: '',
+    sourceUrl: '',
+    value: '',
+    display: '',
+    ext: '',
+  }
 }
 
 /**
- * 列出各算法输出 / pendingPublications.outputs，走文档 17.3：
- * POST /api/tasks/{id}/outputs（filePaths 登记任务产物）。
- * 旧数据集 imports 暂屏蔽。
+ * 列出各算法输出 / pendingPublications.outputs：
+ * 1) fileType=plotPhotoSet → POST /api/tasks/{id}/output-folders，拿到 folderId
+ * 2) 同任务其它 geojson → POST /api/tasks/{id}/outputs，带 relatedFileId=folderId，attribute=dates
+ * 3) 其余文件仍走 outputs（不关联文件夹）
  */
 export async function uploadAlgorithmOutsToDataset(
   algorithm,
@@ -495,50 +835,150 @@ export async function uploadAlgorithmOutsToDataset(
 ) {
   const batches = buildTaskOutputBatches({ algorithm, pendingPublications, taskId })
   const listed = dedupeOutList(batches.flatMap((batch) => batch.items || []))
+  const folderBatches = batches.filter((batch) => batch.kind === 'folder')
+  const fileBatches = batches.filter((batch) => batch.kind !== 'folder')
+  const orderedBatches = [...folderBatches, ...fileBatches]
 
-  console.log('[workflow-outputs] collect structure (task outputs 17.3)', {
+  console.log('[workflow-outputs] collect structure', {
     taskId: taskId || null,
-    batches: batches.map((batch) => ({
+    batches: orderedBatches.map((batch) => ({
+      kind: batch.kind || 'files',
+      linkFolder: Boolean(batch.linkFolder),
       taskId: batch.taskId,
       name: batch.name,
       dataType: batch.dataType,
       module: batch.module,
+      attribute: batch.attribute || null,
+      folderPath: batch.folderPath || null,
       filePaths: batch.filePaths,
     })),
     listed: listed.map((item) => ({
       name: item.name,
+      fileType: item.fileType || '',
+      dates: item.dates ?? null,
+      rootAbsolutePath: item.rootAbsolutePath || '',
       absolutePath: item.absolutePath,
       url: item.url,
     })),
   })
 
-  if (!batches.length) return listed
+  if (!orderedBatches.length) return listed
 
   const projectFiles = []
   const matchedByPath = new Map()
+  const folderByPath = new Map()
+  // taskId / taskId::dataType::module → { folderId, dataType, module, result }
+  const folderRegistry = new Map()
+
+  const reportProgress = (i, event) => {
+    if (!onProgress) return
+    if (orderedBatches.length <= 1) {
+      onProgress(event)
+      return
+    }
+    const base = Math.round((i / orderedBatches.length) * 100)
+    const span = Math.round(100 / orderedBatches.length)
+    const local = Number(event?.percent) || 0
+    onProgress({
+      ...event,
+      percent: Math.min(100, base + Math.round((local / 100) * span)),
+    })
+  }
 
   try {
-    for (let i = 0; i < batches.length; i += 1) {
-      const batch = batches[i]
+    for (let i = 0; i < orderedBatches.length; i += 1) {
+      const batch = orderedBatches[i]
+      if (batch.kind === 'folder') {
+        reportProgress(i, { loaded: 0, total: 0, percent: 10, phase: 'processing' })
+        const result = await registerTaskOutputFolders(batch.taskId, {
+          folderPath: batch.folderPath,
+          attribute: batch.attribute,
+          name: batch.name,
+          dataType: batch.dataType,
+          module: batch.module,
+          businessType: batch.businessType,
+          metadata: batch.metadata,
+        })
+        if (signal?.aborted) {
+          const error = new Error('上传已取消')
+          error.name = 'AbortError'
+          throw error
+        }
+        const folderId = result?.folderId != null ? String(result.folderId) : ''
+        folderByPath.set(batch.folderPath, result)
+        if (folderId) {
+          const entry = {
+            folderId,
+            dataType: batch.dataType,
+            module: batch.module,
+            dates: batch.dates,
+            datesAttribute: batch.datesAttribute || formatDatesAttribute({ dates: batch.dates }),
+            result,
+          }
+          folderRegistry.set(batch.taskId, entry)
+          folderRegistry.set(`${batch.taskId}::${batch.dataType}::${batch.module}`, entry)
+        }
+        console.log('[workflow-outputs] folder imported', {
+          taskId: batch.taskId,
+          folderPath: batch.folderPath,
+          folderId: folderId || null,
+          dates: batch.dates ?? null,
+          datesAttribute: batch.datesAttribute || null,
+        })
+        reportProgress(i, { loaded: 0, total: 0, percent: 100, phase: 'done' })
+        continue
+      }
+
+      const linked = resolveLinkedFolder(folderRegistry, batch)
+      if (batch.linkFolder && !linked?.folderId) {
+        console.warn('[workflow-outputs] geojson 等待 folderId 失败，跳过关联', {
+          taskId: batch.taskId,
+          filePaths: batch.filePaths,
+          registryKeys: [...folderRegistry.keys()],
+        })
+      }
+
+      // 关联文件夹时复用 folder 的 dataType/module，才能落到同一成果数据集
+      const dataType = linked?.folderId ? linked.dataType || batch.dataType : batch.dataType
+      const module = linked?.folderId ? linked.module || batch.module : batch.module
+      // dates 在 plotPhotoSet 上（如 ["1008","1028"]），plotBoundary/geojson 本身没有
+      const attribute = batch.linkFolder
+        ? formatDatesAttribute({ dates: batch.dates }) ||
+          batch.attribute ||
+          formatDatesAttribute(batch.items?.[0]) ||
+          linked?.datesAttribute ||
+          formatDatesAttribute({ dates: linked?.dates }) ||
+          ''
+        : ''
+
+      console.log('[workflow-outputs] POST outputs params', {
+        taskId: batch.taskId,
+        linkFolder: Boolean(batch.linkFolder),
+        relatedFileId: linked?.folderId || null,
+        attribute: attribute || null,
+        folderDates: linked?.dates ?? null,
+        dataType,
+        module,
+        filePaths: batch.filePaths,
+      })
+
+      if (batch.linkFolder && linked?.folderId && !attribute) {
+        console.warn('[workflow-outputs] 已关联 folderId 但缺少 dates/attribute', {
+          taskId: batch.taskId,
+          folderId: linked.folderId,
+          batchDates: batch.dates ?? null,
+          linkedDates: linked.dates ?? null,
+        })
+      }
+
       const uploaded = await registerTaskOutputs(batch.taskId, {
         name: batch.name,
-        dataType: batch.dataType,
-        module: batch.module,
+        dataType,
+        module,
         filePaths: batch.filePaths,
-        onProgress: (event) => {
-          if (!onProgress) return
-          if (batches.length <= 1) {
-            onProgress(event)
-            return
-          }
-          const base = Math.round((i / batches.length) * 100)
-          const span = Math.round(100 / batches.length)
-          const local = Number(event?.percent) || 0
-          onProgress({
-            ...event,
-            percent: Math.min(100, base + Math.round((local / 100) * span)),
-          })
-        },
+        relatedFileId: batch.linkFolder ? linked?.folderId || undefined : undefined,
+        attribute: batch.linkFolder && attribute ? attribute : undefined,
+        onProgress: (event) => reportProgress(i, event),
         signal,
       })
       const files = Array.isArray(uploaded) ? uploaded : uploaded ? [uploaded] : []
@@ -551,17 +991,33 @@ export async function uploadAlgorithmOutsToDataset(
     // 旧 imports 的 409 覆盖逻辑暂不用于任务产物接口
     // if (error?.code === 409) { ... importDatasetByFilePaths ... }
     console.warn('[workflow-outputs] task outputs failed', error)
-    return listed.map((out) =>
-      outImportPath(out)
-        ? { ...out, uploadOk: false, error: error?.message || '登记任务产物失败' }
-        : out,
-    )
+    return listed.map((out) => {
+      if (!outImportPath(out)) return out
+      if (isPlotPhotoSet(out) && folderByPath.has(outImportPath(out))) {
+        return applyFolderImportResult(out, folderByPath.get(outImportPath(out)))
+      }
+      return { ...out, uploadOk: false, error: error?.message || '登记任务产物失败' }
+    })
   }
 
   const used = new Set()
   const files = listed.map((out) => {
     const importUrl = outImportPath(out)
     if (!importUrl) return out
+
+    if (isPlotPhotoSet(out) || folderByPath.has(importUrl)) {
+      const folderResult = folderByPath.get(importUrl)
+      if (!folderResult) {
+        return {
+          ...out,
+          sourceUrl: importUrl,
+          uploadOk: false,
+          error: '文件夹导入未返回结果',
+        }
+      }
+      return applyFolderImportResult({ ...out, sourceUrl: importUrl }, folderResult)
+    }
+
     let matched = matchedByPath.get(importUrl) || null
     if (matched && used.has(matched)) matched = null
     if (!matched) {
@@ -584,10 +1040,30 @@ export async function uploadAlgorithmOutsToDataset(
         error: projectFiles.length ? '未匹配到入库文件' : '登记未返回文件',
       }
     }
-    return applyImportResult({ ...out, sourceUrl: importUrl }, matched)
+    const linkedFolder =
+      folderRegistry.get(`${out.taskId || ''}::${out.dataType || ''}::${out.module || ''}`) ||
+      (out.taskId ? folderRegistry.get(String(out.taskId)) : null) ||
+      [...folderRegistry.values()][0] ||
+      null
+    const merged = applyImportResult(
+      {
+        ...out,
+        sourceUrl: importUrl,
+        relatedFileId: out.relatedFileId || linkedFolder?.folderId || '',
+        dates: out.dates ?? linkedFolder?.dates ?? null,
+        attribute:
+          out.attribute ||
+          linkedFolder?.datesAttribute ||
+          (linkedFolder?.dates != null ? JSON.stringify(linkedFolder.dates) : ''),
+      },
+      matched,
+    )
+    return merged
   })
 
   files.imports = projectFiles
+  files.folders = [...folderByPath.values()]
+
   return files
 }
 

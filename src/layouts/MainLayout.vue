@@ -26,6 +26,11 @@ function openMap(next) {
   const key = layerDupeKey(next)
   const existing = layers.value.find((item) => layerDupeKey(item) === key)
   if (existing) {
+    if (next.photoMatch) {
+      layers.value = layers.value.map((item) =>
+        item.id === existing.id ? { ...item, photoMatch: next.photoMatch } : item,
+      )
+    }
     fitLayerId.value = existing.id
     cover.value = false
     return
@@ -42,6 +47,7 @@ function openMap(next) {
       mapUrl: next.mapUrl || '',
       wmsUrl: next.wmsUrl || '',
       wmsLayer: next.wmsLayer || '',
+      photoMatch: next.photoMatch || null,
       visible: true,
     },
   ]

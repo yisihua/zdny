@@ -19,7 +19,10 @@ import { register } from 'ol/proj/proj4'
 import proj4 from 'proj4'
 import { Fill, Stroke, Style, Circle as CircleStyle } from 'ol/style'
 import { defaults as defaultControls } from 'ol/control/defaults'
+import { ElMessage } from 'element-plus'
 import { blobToImage, fetchAuthMapPng } from '@/api/map'
+import { fetchFileById } from '@/api/files'
+import { t } from '@/i18n'
 import 'ol/ol.css'
 
 proj4.defs('EPSG:32651', '+proj=utm +zone=51 +datum=WGS84 +units=m +no_defs +type=crs')
@@ -48,6 +51,19 @@ const blobUrls = []
 const abortControllers = new Set()
 /** id -> { olLayer, extent3857 } */
 const overlayMap = new Map()
+/** 小区照片预览弹窗 */
+const photoPreview = ref({
+  open: false,
+  featureName: '',
+  dates: [],
+  activeDate: '',
+  imageUrl: '',
+  fileName: '',
+  loading: false,
+  error: '',
+})
+const photoObjectUrls = []
+let photoLoadToken = 0
 
 const GEOSERVER_ORIGIN = String(
   import.meta.env.VITE_GEOSERVER_ORIGIN || 'http://10.202.210.30:32860/geoserver',
@@ -216,6 +232,261 @@ function layerStyle(kind) {
       stroke: new Stroke({ color: '#042117', width: 1 }),
     }),
   })
+}
+
+function relativePathFileName(path) {
+  const text = String(path || '').split('?')[0]
+  const parts = text.split(/[/\\]/)
+  return parts[parts.length - 1] || text
+}
+
+function normalizeToken(value) {
+  if (value == null || value === '') return ''
+  let text = String(value).trim()
+  if (/^-?\d+\.0+$/.test(text)) text = text.replace(/\.0+$/, '')
+  return text
+}
+
+function attributePrefixes(attribute) {
+  if (attribute == null || attribute === '') return []
+  if (Array.isArray(attribute)) return attribute.map((item) => normalizeToken(item)).filter(Boolean)
+  const raw = String(attribute).trim()
+  if (!raw) return []
+  if (raw.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        return parsed.map((item) => normalizeToken(item)).filter(Boolean)
+      }
+    } catch {
+      // keep raw
+    }
+  }
+  return [normalizeToken(raw)].filter(Boolean)
+}
+
+function featurePlotName(feature) {
+  if (!feature?.getProperties) return ''
+  const props = feature.getProperties() || {}
+  const preferred = [
+    'name',
+    'Name',
+    'NAME',
+    'plot_name',
+    'plotName',
+    'PlotName',
+    'PLOT_NAME',
+    'plot_id',
+    'plotId',
+    'id',
+    'ID',
+  ]
+  for (const key of preferred) {
+    const value = normalizeToken(props[key])
+    if (value) return value
+  }
+  const skip = new Set(['geometry', 'boundedBy'])
+  for (const [key, raw] of Object.entries(props)) {
+    if (skip.has(key) || raw == null || typeof raw === 'object') continue
+    const value = normalizeToken(raw)
+    if (value) return value
+  }
+  return ''
+}
+
+function childFileName(item) {
+  return relativePathFileName(
+    item?.relativePath ||
+      item?.relative_path ||
+      item?.originalName ||
+      item?.original_name ||
+      item?.name ||
+      '',
+  )
+}
+
+function fileStem(fileName) {
+  return String(fileName || '').replace(/\.[^.]+$/, '')
+}
+
+function namesEqual(left, right) {
+  const a = normalizeToken(left).toLowerCase()
+  const b = normalizeToken(right).toLowerCase()
+  if (!a || !b) return false
+  return a === b || a.replace(/-/g, '_') === b.replace(/-/g, '_')
+}
+
+function isImageFileName(fileName) {
+  return /\.(jpe?g|png|webp)$/i.test(String(fileName || ''))
+}
+
+function findChildForDateAndName(children, date, name) {
+  const list = Array.isArray(children) ? children : []
+  const wantStem = date ? `${date}_${name}` : String(name)
+  const exact = list.find((item) => {
+    const fileName = childFileName(item)
+    if (!fileName || !isImageFileName(fileName)) return false
+    return namesEqual(fileStem(fileName), wantStem)
+  })
+  if (exact) return exact
+  return (
+    list.find((item) => {
+      const fileName = childFileName(item)
+      if (!fileName || !isImageFileName(fileName)) return false
+      const stem = fileStem(fileName)
+      const parts = stem.split('_')
+      if (parts.length < 2) return namesEqual(stem, name)
+      const fileDate = parts[0]
+      const fileNamePart = parts.slice(1).join('_')
+      const dateOk = !date || namesEqual(fileDate, date)
+      return dateOk && namesEqual(fileNamePart, name)
+    }) || null
+  )
+}
+
+/** 按 attribute 日期数组分别匹配 日期_名称.jpg */
+function matchPhotoByFeatureName(photoMatch, featureName) {
+  const name = normalizeToken(featureName)
+  const dates = attributePrefixes(photoMatch?.attribute)
+  const children = Array.isArray(photoMatch?.children) ? photoMatch.children : []
+  const dateList = dates.length ? dates : ['']
+  const slots = dateList.map((date) => {
+    const target = date ? `${date}_${name}.jpg` : `${name}.jpg`
+    const record = name ? findChildForDateAndName(children, date, name) : null
+    const fileName = record ? childFileName(record) : ''
+    return {
+      date,
+      target,
+      matched: Boolean(record),
+      fileName,
+      relativePath: record?.relativePath || record?.relative_path || '',
+      id: record?.id != null ? String(record.id) : '',
+      record,
+    }
+  })
+  return {
+    dates,
+    slots,
+    targets: slots.map((slot) => slot.target),
+    matches: slots.filter((slot) => slot.matched),
+    sampleFiles: children.slice(0, 8).map((item) => childFileName(item)).filter(Boolean),
+  }
+}
+
+function resolveRecordImageUrl(record) {
+  if (!record || typeof record !== 'object') return ''
+  const candidates = [
+    record.previewUrl,
+    record.fileUrl,
+    record.thumbnailUrl,
+    record.sourceUrl,
+    record.url,
+  ]
+  return candidates.map((item) => String(item || '').trim()).find(Boolean) || ''
+}
+
+function revokePhotoObjectUrls() {
+  while (photoObjectUrls.length) URL.revokeObjectURL(photoObjectUrls.pop())
+}
+
+function closePhotoPreview() {
+  photoLoadToken += 1
+  revokePhotoObjectUrls()
+  photoPreview.value = {
+    open: false,
+    featureName: '',
+    dates: [],
+    activeDate: '',
+    imageUrl: '',
+    fileName: '',
+    loading: false,
+    error: '',
+  }
+}
+
+async function authFetchBlob(url) {
+  const raw = String(url || '').trim()
+  if (!raw) throw new Error('缺少预览地址')
+  const token = localStorage.getItem('token')
+  const response = await fetch(raw, {
+    headers: raw.startsWith('/api/') && token ? { Authorization: `Bearer ${token}` } : undefined,
+  })
+  if (!response.ok) throw new Error(`预览失败（${response.status}）`)
+  return response.blob()
+}
+
+async function loadPhotoSlotImage(slot) {
+  if (!slot?.matched || !slot.record) throw new Error('未匹配到图片')
+  let url = resolveRecordImageUrl(slot.record)
+  if (!url && /^\d+$/.test(slot.id)) {
+    const detail = await fetchFileById(slot.id)
+    url = resolveRecordImageUrl(detail)
+    if (detail && typeof detail === 'object') {
+      slot.record = { ...slot.record, ...detail }
+    }
+  }
+  if (!url) throw new Error('缺少图片地址')
+  const blob = await authFetchBlob(url)
+  const objectUrl = URL.createObjectURL(blob)
+  photoObjectUrls.push(objectUrl)
+  return { objectUrl, fileName: slot.fileName || slot.target }
+}
+
+async function openPhotoPreview(featureName, matchResult) {
+  const slots = Array.isArray(matchResult?.slots) ? matchResult.slots : []
+  const matchedSlots = slots.filter((slot) => slot.matched)
+  if (!matchedSlots.length) return
+  const dates = matchedSlots.map((slot) => (slot.date === '' ? '照片' : slot.date))
+  const preferred = matchedSlots[0]
+  const activeDate = preferred?.date === '' ? '照片' : preferred?.date || dates[0]
+  const displaySlots = matchedSlots.map((slot) => ({
+    ...slot,
+    date: slot.date === '' ? '照片' : slot.date,
+  }))
+  photoPreview.value = {
+    open: true,
+    featureName: featureName || '',
+    dates,
+    activeDate,
+    imageUrl: '',
+    fileName: preferred?.fileName || preferred?.target || '',
+    loading: true,
+    error: '',
+    slots: displaySlots,
+  }
+  await selectPhotoDate(activeDate)
+}
+
+async function selectPhotoDate(date) {
+  const nextDate = String(date || '')
+  if (!photoPreview.value.open) return
+  const slots = Array.isArray(photoPreview.value.slots) ? photoPreview.value.slots : []
+  const slot = slots.find((item) => item.date === nextDate) || null
+  const token = ++photoLoadToken
+  photoPreview.value.activeDate = nextDate
+  photoPreview.value.fileName = slot?.fileName || slot?.target || ''
+  photoPreview.value.error = ''
+  photoPreview.value.imageUrl = ''
+  if (!slot?.matched) {
+    photoPreview.value.loading = false
+    photoPreview.value.error = '该日期未匹配到图片'
+    return
+  }
+  photoPreview.value.loading = true
+  try {
+    const { objectUrl, fileName } = await loadPhotoSlotImage(slot)
+    if (token !== photoLoadToken) {
+      URL.revokeObjectURL(objectUrl)
+      return
+    }
+    photoPreview.value.imageUrl = objectUrl
+    photoPreview.value.fileName = fileName
+    photoPreview.value.loading = false
+  } catch (error) {
+    if (token !== photoLoadToken) return
+    photoPreview.value.loading = false
+    photoPreview.value.error = error?.message || '图片加载失败'
+  }
 }
 
 function readGeoJsonFeatures(data) {
@@ -423,6 +694,7 @@ function buildOverlay(entry) {
   }
 
   olLayer.set('layerId', entry.id)
+  olLayer.set('photoMatch', entry.photoMatch || null)
   olLayer.setVisible(entry.visible !== false)
   return { olLayer, extent3857, pendingWms }
 }
@@ -476,6 +748,7 @@ function syncOverlays({ fitId = '' } = {}) {
       }
     }
     slot.olLayer.setVisible(entry.visible !== false)
+    slot.olLayer.set('photoMatch', entry.photoMatch || null)
     // 数组越后层级越高
     slot.olLayer.setZIndex(10 + index)
   })
@@ -484,6 +757,51 @@ function syncOverlays({ fitId = '' } = {}) {
     const target = overlayMap.get(fitId)
     if (target?.extent3857) fitViewToExtent(target.extent3857, { animate: true })
   }
+}
+
+function onMapSingleClick(evt) {
+  if (!map) return
+  let hit = null
+  map.forEachFeatureAtPixel(
+    evt.pixel,
+    (feature, layer) => {
+      if (!feature || !layer) return undefined
+      hit = { feature, layer }
+      return true
+    },
+    {
+      layerFilter: (layer) => Boolean(layer?.getSource?.()?.getFeatures),
+      hitTolerance: 8,
+    },
+  )
+  if (!hit) return
+  const featureName = featurePlotName(hit.feature)
+  const photoMatch = hit.layer.get('photoMatch')
+  if (!photoMatch) {
+    console.log('[map] 要素点击无 photoMatch', {
+      name: featureName || null,
+      properties: hit.feature.getProperties?.() || null,
+    })
+    return
+  }
+  const matchResult = matchPhotoByFeatureName(photoMatch, featureName)
+  console.log('[map] 要素点击匹配照片', {
+    name: featureName || null,
+    attribute: photoMatch?.attribute ?? null,
+    targets: matchResult.targets,
+    childrenCount: Array.isArray(photoMatch?.children) ? photoMatch.children.length : 0,
+    matches: matchResult.matches.map((item) => ({
+      date: item.date,
+      fileName: item.fileName,
+      relativePath: item.relativePath,
+      id: item.id,
+    })),
+  })
+  if (!matchResult.matches.length) {
+    ElMessage.info('无对应图片')
+    return
+  }
+  openPhotoPreview(featureName, matchResult)
 }
 
 function ensureMap() {
@@ -500,6 +818,7 @@ function ensureMap() {
       maxZoom: 20,
     }),
   })
+  map.on('singleclick', onMapSingleClick)
 }
 
 onMounted(() => {
@@ -510,7 +829,13 @@ onMounted(() => {
 })
 
 watch(
-  () => props.layers.map((item) => `${item.id}:${item.visible}`).join('|'),
+  () =>
+    props.layers
+      .map(
+        (item) =>
+          `${item.id}:${item.visible}:${Array.isArray(item.photoMatch?.children) ? item.photoMatch.children.length : 0}`,
+      )
+      .join('|'),
   () => {
     ensureMap()
     const newest = props.layers[props.layers.length - 1]
@@ -536,11 +861,47 @@ onBeforeUnmount(() => {
   map?.setTarget(null)
   map = null
   revokeBlobUrls()
+  closePhotoPreview()
 })
 </script>
 
 <template>
   <div ref="host" class="map"></div>
+
+  <Teleport to="body">
+    <div v-if="photoPreview.open" class="photo-lightbox" @click.self="closePhotoPreview">
+      <div class="photo-panel">
+        <header>
+          <strong>{{ photoPreview.featureName || photoPreview.fileName || '小区照片' }}</strong>
+          <button type="button" @click="closePhotoPreview">{{ t('data.closePreview') }}</button>
+        </header>
+
+        <div v-if="photoPreview.dates.length" class="date-tabs" role="tablist">
+          <button
+            v-for="date in photoPreview.dates"
+            :key="date"
+            type="button"
+            role="tab"
+            :class="{ active: photoPreview.activeDate === date }"
+            :aria-selected="photoPreview.activeDate === date"
+            @click="selectPhotoDate(date)"
+          >
+            {{ date }}
+          </button>
+        </div>
+
+        <p v-if="photoPreview.fileName" class="photo-meta">{{ photoPreview.fileName }}</p>
+        <p v-if="photoPreview.loading" class="photo-tip">加载中…</p>
+        <p v-else-if="photoPreview.error" class="photo-tip error">{{ photoPreview.error }}</p>
+        <img
+          v-else-if="photoPreview.imageUrl"
+          :src="photoPreview.imageUrl"
+          :alt="photoPreview.fileName || photoPreview.featureName"
+        />
+        <p v-else class="photo-tip">暂无图片</p>
+      </div>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -562,5 +923,103 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   color: #e7fff4;
   background: rgba(4, 20, 15, 0.82);
+}
+
+.photo-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(2, 12, 9, 0.78);
+  backdrop-filter: blur(4px);
+}
+
+.photo-panel {
+  display: grid;
+  gap: 10px;
+  width: min(920px, 100%);
+  max-height: min(86vh, 900px);
+  padding: 12px;
+  overflow: auto;
+  border: 1px solid rgba(140, 220, 175, 0.28);
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(12, 48, 36, 0.96), rgba(5, 24, 18, 0.98));
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.42);
+}
+
+.photo-panel header {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.photo-panel strong {
+  min-width: 0;
+  overflow: hidden;
+  color: #f3fff8;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.photo-panel header button {
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid rgba(140, 220, 175, 0.32);
+  border-radius: 8px;
+  color: #e7fff4;
+  background: rgba(3, 18, 14, 0.55);
+  font: inherit;
+  cursor: pointer;
+}
+
+.date-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.date-tabs button {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid rgba(140, 220, 175, 0.28);
+  border-radius: 999px;
+  color: #c9f5dc;
+  background: rgba(3, 18, 14, 0.45);
+  font: inherit;
+  cursor: pointer;
+}
+
+.date-tabs button.active {
+  color: #042117;
+  background: #8cf0ae;
+  border-color: #8cf0ae;
+}
+
+.photo-meta {
+  margin: 0;
+  color: rgba(231, 255, 244, 0.72);
+  font-size: 12px;
+}
+
+.photo-tip {
+  margin: 0;
+  color: rgba(231, 255, 244, 0.78);
+}
+
+.photo-tip.error {
+  color: #ffb4a8;
+}
+
+.photo-panel img {
+  display: block;
+  width: 100%;
+  max-height: calc(86vh - 140px);
+  object-fit: contain;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.28);
 }
 </style>

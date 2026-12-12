@@ -86,6 +86,7 @@ function buildFallbackPayload({ sessionId, algorithm, confirmation, projectId })
 /**
  * 开始运行前登记平台任务。
  * 优先原样使用 workflowTask.body（含 projectId），再 POST createUrl。
+ * 页面选择写入 plan.selectedInputs，不覆盖 steps/parameters 等原字段。
  */
 export async function registerQueuedTask({
   sessionId,
@@ -93,6 +94,7 @@ export async function registerQueuedTask({
   confirmation,
   projectId,
   workflowTask,
+  selectedInputs,
 } = {}) {
   const bodyFromCard = workflowTask?.body
   let payload
@@ -107,6 +109,17 @@ export async function registerQueuedTask({
     }
   } else {
     payload = buildFallbackPayload({ sessionId, algorithm, confirmation, projectId })
+  }
+
+  if (selectedInputs && typeof selectedInputs === 'object' && !Array.isArray(selectedInputs)) {
+    const prevPlan =
+      payload.plan && typeof payload.plan === 'object' && !Array.isArray(payload.plan)
+        ? payload.plan
+        : {}
+    payload.plan = {
+      ...prevPlan,
+      selectedInputs,
+    }
   }
 
   if (!payload.sessionId) throw new Error('缺少会话 ID，无法登记任务')
@@ -174,13 +187,64 @@ function normalizeFilePathList(filePaths) {
 }
 
 /**
+ * 文件夹路径导入：POST /api/tasks/{taskId}/output-folders
+ * JSON：folderPath / name / dataType / module，可选 attribute / metadata / businessType
+ * 成功 data：{ folderId, successCount, failureCount, failures, failureReportUrl, ... }
+ */
+export function registerTaskOutputFolders(
+  taskId,
+  { folderPath, attribute, name, dataType, module, metadata, businessType } = {},
+) {
+  const id = asId(taskId)
+  if (!id) return Promise.reject(new Error('缺少 taskId，无法导入成果文件夹'))
+
+  const path = String(folderPath || '').trim()
+  const datasetName = String(name || '').trim()
+  const type = String(dataType || '').trim()
+  const mod = String(module || '').trim()
+  if (!path) return Promise.reject(new Error('缺少 folderPath'))
+  if (path.length > 1024) return Promise.reject(new Error('folderPath 最长 1024 字符'))
+  if (!datasetName) return Promise.reject(new Error('缺少产物数据集 name'))
+  if (!type) return Promise.reject(new Error('缺少 dataType'))
+  if (!mod) return Promise.reject(new Error('缺少 module'))
+
+  const body = {
+    folderPath: path,
+    name: datasetName.slice(0, 256),
+    dataType: type,
+    module: mod,
+  }
+  const attr = attribute == null ? '' : String(attribute)
+  if (attr) body.attribute = attr.slice(0, 65536)
+  if (businessType != null && String(businessType).trim()) {
+    body.businessType = String(businessType).trim().slice(0, 128)
+  }
+  if (metadata != null && typeof metadata === 'object' && !Array.isArray(metadata)) {
+    body.metadata = metadata
+  }
+
+  console.log('[tasks] POST output-folders', {
+    taskId: id,
+    folderPath: path,
+    name: body.name,
+    dataType: type,
+    module: mod,
+    attribute: body.attribute || null,
+  })
+
+  // 文件夹导入为同步遍历，目录规模大时需更长超时
+  return request.post(`/tasks/${encodeURIComponent(id)}/output-folders`, body, { timeout: 600000 })
+}
+
+/**
  * 文档 17.3：POST /api/tasks/{id}/outputs
  * multipart：name / dataType / module / filePaths|files
+ * 可选 relatedFileId / attribute（关联已导入的 FOLDER）
  * 成功 data：ProjectFile[]
  */
 export function registerTaskOutputs(
   taskId,
-  { name, dataType, module, files, filePaths, onProgress, signal } = {},
+  { name, dataType, module, files, filePaths, relatedFileId, attribute, onProgress, signal } = {},
 ) {
   const id = asId(taskId)
   if (!id) return Promise.reject(new Error('缺少 taskId，无法登记任务产物'))
@@ -190,6 +254,9 @@ export function registerTaskOutputs(
   const mod = String(module || '').trim()
   const fileList = Array.from(files || [])
   const pathList = normalizeFilePathList(filePaths)
+  // folderId 可能是雪花字符串；勿用 Number，避免精度丢失后 asId 异常
+  const folderId = relatedFileId == null || relatedFileId === '' ? '' : String(relatedFileId).trim()
+  const attr = attribute == null ? '' : String(attribute)
 
   if (!datasetName) return Promise.reject(new Error('缺少产物数据集 name'))
   if (!type) return Promise.reject(new Error('缺少 dataType'))
@@ -202,6 +269,8 @@ export function registerTaskOutputs(
   form.append('name', datasetName.slice(0, 256))
   form.append('dataType', type)
   form.append('module', mod)
+  if (folderId) form.append('relatedFileId', folderId)
+  if (attr) form.append('attribute', attr.slice(0, 65536))
   fileList.forEach((file) => {
     const relative = file.webkitRelativePath || file.name
     form.append('files', file, relative)
@@ -220,6 +289,11 @@ export function registerTaskOutputs(
     name: datasetName,
     dataType: type,
     module: mod,
+    relatedFileId: folderId || null,
+    hasRelatedFileId: Boolean(folderId),
+    attribute: attr ? attr.slice(0, 120) : null,
+    hasAttribute: Boolean(attr),
+    formKeys: [...form.keys()],
     filePathCount: pathList.length,
     fileCount: fileList.length,
     filePaths: pathList,

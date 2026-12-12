@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import WorkflowNode from './WorkflowNode.vue'
-import { fetchAgentRunSnapshot, streamAgentRun } from '@/api/agentRun'
+import { fetchAgentRunSnapshot, streamAgentRun, toAgentRunAlgorithm } from '@/api/agentRun'
 import { fetchWorkflowTask } from '@/api/llmChat'
 import { registerQueuedTask } from '@/api/task'
 import { markAlgorithmTreeDone } from '@/api/llmChat'
@@ -172,7 +172,7 @@ async function publishOutputs(root, pendingList = [], runEventId = '', taskId = 
     })),
   })
 
-  // 暂屏蔽数据集 imports；改走文档 17.3 POST /api/tasks/{id}/outputs
+  // plotPhotoSet → output-folders 得 folderId；同任务 geojson → outputs+relatedFileId+dates
   uploadCount.value =
     publications.reduce((sum, pub) => sum + (Array.isArray(pub?.outputs) ? pub.outputs.length : 0), 0) ||
     treeOuts.filter((item) => item.url || item.absolutePath).length
@@ -285,6 +285,7 @@ async function start() {
       algorithmName: root.name,
       startUrl,
       projectId,
+      selectedInputKeys: Object.keys(selectedInputs),
     })
     const queued = await registerQueuedTask({
       sessionId: props.sessionId,
@@ -292,6 +293,7 @@ async function start() {
       confirmation: workflowTask?.body?.confirmation || '确认计划及输入数据',
       projectId,
       workflowTask,
+      selectedInputs,
     })
     const taskId = String(queued?.id || '')
     console.log('[workflow] /api/tasks response id', taskId)
@@ -299,7 +301,12 @@ async function start() {
 
     emit('run-start', props.group)
 
-    const runBody = { taskId }
+    const selectedAlgorithm = toAgentRunAlgorithm(root)
+    const runBody = {
+      taskId,
+      inputs: selectedInputs,
+      algorithm: selectedAlgorithm,
+    }
     if (recalculate != null && recalculate !== '') {
       runBody.recalculate = String(recalculate)
     }
@@ -309,6 +316,7 @@ async function start() {
       name: root.name,
       taskId,
       startUrl,
+      inputKeys: Object.keys(selectedInputs),
       recalculate: runBody.recalculate || null,
       children: (root.children || []).map((item) => item.id),
     })
@@ -317,6 +325,8 @@ async function start() {
     await streamAgentRun({
       taskId,
       recalculate: runBody.recalculate,
+      inputs: selectedInputs,
+      algorithm: selectedAlgorithm,
       startUrl,
       signal: abortCtrl.signal,
       onEvent: (event) => {
