@@ -61,7 +61,11 @@ watch(
           @run-done="$emit('workflow-run-done', item.id, $event)"
           @outputs="$emit('workflow-outputs', item.id, $event)"
         />
-        <WorkflowOutputs v-else-if="item.type === 'outputs'" :files="item.files || []" />
+        <WorkflowOutputs
+          v-else-if="item.type === 'outputs'"
+          :files="item.files || []"
+          :question="item.question || ''"
+        />
         <div v-else-if="item.thinking && !item.content" class="thinking">
           <span>{{ t('chat.thinking') }}</span>
           <i /><i /><i />

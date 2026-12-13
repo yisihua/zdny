@@ -98,8 +98,7 @@ function mapGroup(item) {
 
 const displayMessages = computed(() => {
   const extras = localExtras.value[activeId.value] || []
-  const merged = extras.length ? [...messages.value, ...extras] : messages.value
-  return applyWorkflowCompletionToMessages(merged)
+  return extras.length ? [...messages.value, ...extras] : messages.value
 })
 
 function toUiMessage(item) {
@@ -130,6 +129,7 @@ function toUiMessage(item) {
         type: 'outputs',
         content: '',
         files: outputFiles,
+        question: String(outputFiles.question || ''),
       }
     }
     const doneInfo = parseWorkflowDoneMessage(item.content)
@@ -274,12 +274,13 @@ async function loadMessages(sessionId) {
       page += 1
     } while (page <= totalPages && page <= 40)
 
-    messages.value = Array.from(map.values()).sort((a, b) => {
+    const sorted = Array.from(map.values()).sort((a, b) => {
       const ta = a.createdAt || ''
       const tb = b.createdAt || ''
       if (ta !== tb) return ta.localeCompare(tb)
       return String(a.id).localeCompare(String(b.id))
     })
+    messages.value = applyWorkflowCompletionToMessages(sorted)
   } catch {
     messages.value = []
   } finally {
@@ -765,13 +766,15 @@ async function onWorkflowRunDone(workflowId, group) {
   }
 }
 
-async function onWorkflowOutputs(workflowId, files) {
+async function onWorkflowOutputs(_workflowId, files) {
   const sessionId = activeId.value
   if (!sessionId || !Array.isArray(files) || !files.length) return
-  markWorkflowMessageDone(workflowId)
+  // 中间产物不代表工作流结束；完成只由 run-done / workflow_done 标记
   // 整包保存：files 展示项 + imports 接口原始回调
+  const question = String(files.question || '').trim()
   const content = serializeWorkflowOutputsMessage({
     files,
+    question,
     imports: Array.isArray(files.imports) ? files.imports : undefined,
   })
   const savedFiles = parseWorkflowOutputsMessage(content) || files
@@ -781,6 +784,7 @@ async function onWorkflowOutputs(workflowId, files) {
     role: 'assistant',
     type: 'outputs',
     files: savedFiles,
+    question: String(savedFiles.question || question),
   })
   try {
     const saved = await createSessionMessage(sessionId, {

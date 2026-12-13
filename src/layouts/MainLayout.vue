@@ -47,6 +47,7 @@ function openMap(next) {
       mapUrl: next.mapUrl || '',
       wmsUrl: next.wmsUrl || '',
       wmsLayer: next.wmsLayer || '',
+      labelField: next.labelField || '',
       photoMatch: next.photoMatch || null,
       visible: true,
     },

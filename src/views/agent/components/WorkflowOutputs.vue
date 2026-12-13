@@ -138,9 +138,11 @@ async function fetchJsonWithAuth(url) {
 
 const props = defineProps({
   files: { type: Array, default: () => [] },
+  question: { type: String, default: '' },
 })
 
 const { openMap } = useMapPanel()
+const questionText = computed(() => String(props.question || '').trim())
 
 const previewingId = ref('')
 const downloadingId = ref('')
@@ -163,6 +165,14 @@ const previewTableRows = computed(() => {
   if (preview.value.showAll || !preview.value.truncated) return rows
   return rows.slice(0, TABLE_PREVIEW_LIMIT)
 })
+
+const previewHeaderRow = computed(() => previewTableRows.value[0] || [])
+const previewBodyRows = computed(() => previewTableRows.value.slice(1))
+const previewHasMeta = computed(
+  () =>
+    Boolean(preview.value.sheetName) ||
+    (Boolean(preview.value.truncated) && preview.value.totalRows > 0),
+)
 
 const downloadableIds = computed(() => {
   const ids = []
@@ -492,10 +502,17 @@ onBeforeUnmount(closePreview)
       </li>
     </ul>
     <p v-else class="empty">{{ t('workflow.outputsEmpty') }}</p>
+    <p v-if="questionText" class="question">{{ questionText }}</p>
 
     <Teleport to="body">
       <div v-if="preview.open" class="lightbox" @click.self="closePreview">
-        <div class="lightbox-panel" :class="{ wide: preview.kind === 'table' || preview.kind === 'pdf' }">
+        <div
+          class="lightbox-panel"
+          :class="{
+            wide: preview.kind === 'table' || preview.kind === 'pdf',
+            'table-mode': preview.kind === 'table',
+          }"
+        >
           <header>
             <strong>{{ preview.name }}</strong>
             <button type="button" @click="closePreview">{{ t('data.closePreview') }}</button>
@@ -510,8 +527,8 @@ onBeforeUnmount(closePreview)
             :title="preview.name"
           />
 
-          <div v-else-if="preview.kind === 'table'" class="table-wrap">
-            <div class="table-meta">
+          <div v-else-if="preview.kind === 'table'" class="table-wrap" :class="{ 'has-meta': previewHasMeta }">
+            <div v-if="previewHasMeta" class="table-meta">
               <p v-if="preview.sheetName" class="tip">{{ t('data.previewSheet', { name: preview.sheetName }) }}</p>
               <p v-if="preview.truncated && !preview.showAll" class="tip">
                 {{ t('data.previewTruncated', { total: preview.totalRows }) }}
@@ -523,9 +540,14 @@ onBeforeUnmount(closePreview)
               </p>
             </div>
             <table>
+              <thead v-if="previewHeaderRow.length">
+                <tr>
+                  <th v-for="(cell, cellIndex) in previewHeaderRow" :key="`h-${cellIndex}`">{{ cell }}</th>
+                </tr>
+              </thead>
               <tbody>
-                <tr v-for="(row, rowIndex) in previewTableRows" :key="rowIndex" :class="{ head: rowIndex === 0 }">
-                  <td v-for="(cell, cellIndex) in row" :key="`${rowIndex}-${cellIndex}`">{{ cell }}</td>
+                <tr v-for="(row, rowIndex) in previewBodyRows" :key="`r-${rowIndex}`">
+                  <td v-for="(cell, cellIndex) in row" :key="`r-${rowIndex}-${cellIndex}`">{{ cell }}</td>
                 </tr>
               </tbody>
             </table>
@@ -581,6 +603,18 @@ h3 {
 .download-all:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.question {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid rgba(140, 220, 175, 0.16);
+  border-radius: 10px;
+  color: #d7ffe8;
+  background: rgba(8, 32, 24, 0.55);
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
 }
 
 .files {
@@ -735,6 +769,12 @@ h3 {
   width: min(1100px, 100%);
 }
 
+/* 宽表只在 table-wrap 内滚动，避免外层再出横向滚动把 sticky 表头带偏 */
+.lightbox-panel.table-mode {
+  overflow: hidden;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
 .lightbox-panel header {
   display: flex;
   gap: 12px;
@@ -782,6 +822,8 @@ h3 {
 }
 
 .table-wrap {
+  min-width: 0;
+  width: 100%;
   overflow: auto;
   max-height: calc(86vh - 90px);
   border: 1px solid rgba(140, 220, 175, 0.18);
@@ -795,7 +837,7 @@ h3 {
   gap: 6px 14px;
   position: sticky;
   top: 0;
-  z-index: 2;
+  z-index: 3;
   padding: 8px 10px;
   background: rgba(8, 40, 30, 0.96);
 }
@@ -813,12 +855,15 @@ h3 {
 .table-wrap table {
   width: max-content;
   min-width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   color: #edfff6;
   font-size: 12px;
 }
 
+.table-wrap th,
 .table-wrap td {
+  box-sizing: border-box;
   max-width: 240px;
   padding: 8px 10px;
   border-bottom: 1px solid rgba(140, 220, 175, 0.12);
@@ -826,17 +871,24 @@ h3 {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: left;
+  vertical-align: middle;
 }
 
-.table-wrap tr.head td {
+.table-wrap thead th {
   position: sticky;
   top: 0;
+  z-index: 2;
   color: #8dffc8;
   background: rgba(8, 40, 30, 0.96);
   font-weight: 700;
 }
 
-.table-wrap tr:nth-child(even) td {
+.table-wrap.has-meta thead th {
+  top: 36px;
+}
+
+.table-wrap tbody tr:nth-child(even) td {
   background: rgba(3, 18, 14, 0.35);
 }
 

@@ -823,6 +823,56 @@ function applyFolderImportResult(out, result) {
 }
 
 /**
+ * 田间编号确认前：把 boundaryPreview.absolutePath 登记为任务产物，返回 ProjectFile。
+ */
+export async function uploadBoundaryPreview({
+  taskId,
+  boundaryPreview,
+  signal,
+  defaultName = '待编号小区边界',
+  mapRole = 'numberedBoundary',
+} = {}) {
+  const id = String(taskId || '').trim()
+  const preview = boundaryPreview && typeof boundaryPreview === 'object' ? boundaryPreview : null
+  const absolutePath = String(preview?.absolutePath || '').trim()
+  if (!id) throw new Error('缺少 taskId，无法登记边界预览')
+  if (!absolutePath) throw new Error('缺少 boundaryPreview.absolutePath')
+
+  const name = String(preview?.name || defaultName).trim() || defaultName
+  const uploaded = await registerTaskOutputs(id, {
+    name: name.slice(0, 256),
+    dataType: 'PLOT_BOUNDARY',
+    module: 'plot-extraction',
+    filePaths: [absolutePath],
+    signal,
+  })
+  const files = Array.isArray(uploaded) ? uploaded : uploaded ? [uploaded] : []
+  const file = files[0] || null
+  if (!file) throw new Error('边界预览登记成功但未返回文件')
+
+  return {
+    ...file,
+    id: file.id != null ? String(file.id) : '',
+    name: file.originalName || name,
+    originalName: file.originalName || name,
+    fileUrl: file.fileUrl || '',
+    previewUrl: file.previewUrl || '',
+    mapUrl: file.mapUrl || '',
+    wmsUrl: file.wmsUrl || file.metadata?.wmsUrl || '',
+    publishStatus: file.publishStatus || '',
+    sourceUrl: toProxiedArtifactUrl(preview?.url || '') || absolutePath,
+    absolutePath,
+    presentation: {
+      kind: 'map',
+      title: name,
+      mapRole,
+      labelField: 'plot_id',
+    },
+    uploadOk: true,
+  }
+}
+
+/**
  * 列出各算法输出 / pendingPublications.outputs：
  * 1) fileType=plotPhotoSet → POST /api/tasks/{id}/output-folders，拿到 folderId
  * 2) 同任务其它 geojson → POST /api/tasks/{id}/outputs，带 relatedFileId=folderId，attribute=dates

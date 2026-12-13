@@ -176,7 +176,8 @@ export function parseWorkflowDoneMessage(content) {
 }
 
 /**
- * 根据后续 outputs / workflow_done 标记，把历史工作流卡片恢复为已完成。
+ * 仅在出现 workflow_done 时把历史工作流卡片恢复为已完成。
+ * 中间产物（分割结果、待编号边界）也会写入 outputs，不能据此把未完成节点刷成 100%。
  */
 export function applyWorkflowCompletionToMessages(messages) {
   const list = Array.isArray(messages) ? messages : []
@@ -194,16 +195,11 @@ export function applyWorkflowCompletionToMessages(messages) {
 
     const groupId = String(item.group.id || item.group.algorithm.id || '')
     let done = Boolean(groupId && doneGroupIds.has(groupId))
-    if (item.group.algorithm.status === 'succeeded') done = true
 
     if (!done) {
       for (let j = i + 1; j < list.length; j += 1) {
         const later = list[j]
         if (later?.type === 'workflow') break
-        if (later?.type === 'outputs') {
-          done = true
-          break
-        }
         if (later?.type === 'workflow_done') {
           if (!later.groupId || String(later.groupId) === groupId) {
             done = true
@@ -317,11 +313,14 @@ export function serializeWorkflowOutputsMessage(input) {
       ? files.imports
       : collectImportsFromFiles(files)
   const list = files.map((file) => pickWorkflowOutputFile(file)).filter(Boolean)
-  return JSON.stringify({
+  const question = String((!Array.isArray(input) && input?.question) || files.question || '').trim()
+  const payload = {
     type: 'workflow_outputs',
     files: list,
     imports,
-  })
+  }
+  if (question) payload.question = question
+  return JSON.stringify(payload)
 }
 
 export function parseWorkflowOutputsMessage(content) {
@@ -333,7 +332,7 @@ export function parseWorkflowOutputsMessage(content) {
     const files = Array.isArray(parsed.files) ? parsed.files : []
     const imports = Array.isArray(parsed.imports) ? parsed.imports : []
     let importIndex = 0
-    return files
+    const list = files
       .map((file) => {
         if (file?.serverFile) return pickWorkflowOutputFile(file)
         // 按有 url 的输出顺序回填 imports 回调
@@ -345,6 +344,9 @@ export function parseWorkflowOutputsMessage(content) {
         return pickWorkflowOutputFile(file)
       })
       .filter(Boolean)
+    const question = String(parsed.question || '').trim()
+    if (question) list.question = question
+    return list
   } catch {
     return null
   }

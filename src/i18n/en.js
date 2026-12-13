@@ -172,6 +172,8 @@ export default {
   'workflow.summary': 'Run status',
   'workflow.branch': '{busy}/{total} branches still running',
   'workflow.allDone': 'All branches finished',
+  'workflow.awaitingBoundary': 'Waiting for plot numbering',
+  'workflow.awaitingBoundaryShort': 'Waiting',
   'workflow.params': 'Inputs',
   'workflow.files': 'Files',
   'workflow.choose': 'Choose',

@@ -17,7 +17,7 @@ import WMSCapabilities from 'ol/format/WMSCapabilities'
 import { fromLonLat, get as getProjection, transformExtent } from 'ol/proj'
 import { register } from 'ol/proj/proj4'
 import proj4 from 'proj4'
-import { Fill, Stroke, Style, Circle as CircleStyle } from 'ol/style'
+import { Fill, Stroke, Style, Circle as CircleStyle, Text } from 'ol/style'
 import { defaults as defaultControls } from 'ol/control/defaults'
 import { ElMessage } from 'element-plus'
 import { blobToImage, fetchAuthMapPng } from '@/api/map'
@@ -221,9 +221,9 @@ function toViewExtent(nativeExtent, nativeSrs) {
   }
 }
 
-function layerStyle(kind) {
+function layerStyle(kind, { labelField = '' } = {}) {
   const fill = isGeoJsonKind(kind) ? 'rgba(47, 191, 106, 0.28)' : 'rgba(80, 200, 140, 0.18)'
-  return new Style({
+  const base = {
     fill: new Fill({ color: fill }),
     stroke: new Stroke({ color: '#8cf0ae', width: 2 }),
     image: new CircleStyle({
@@ -231,7 +231,25 @@ function layerStyle(kind) {
       fill: new Fill({ color: '#8cf0ae' }),
       stroke: new Stroke({ color: '#042117', width: 1 }),
     }),
-  })
+  }
+  if (!labelField) return new Style(base)
+
+  return (feature) => {
+    const props = feature?.getProperties?.() || {}
+    const label = normalizeToken(props[labelField] ?? feature?.get?.(labelField))
+    return new Style({
+      ...base,
+      text: label
+        ? new Text({
+            text: label,
+            font: '600 12px sans-serif',
+            fill: new Fill({ color: '#f3fff8' }),
+            stroke: new Stroke({ color: 'rgba(4, 33, 23, 0.9)', width: 3 }),
+            overflow: true,
+          })
+        : undefined,
+    })
+  }
 }
 
 function relativePathFileName(path) {
@@ -502,12 +520,16 @@ function readGeoJsonFeatures(data) {
   }
 }
 
+/** 视图可继续放大；底图瓦片最高仍为 16，超出后只拉伸已有影像 */
+const VIEW_MAX_ZOOM = 24
+const BASE_TILE_MAX_ZOOM = 16
+
 function createBaseLayer() {
   return new TileLayer({
     source: new XYZ({
       url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
       attributions: 'Tiles © Esri',
-      maxZoom: 16,
+      maxZoom: BASE_TILE_MAX_ZOOM,
     }),
     zIndex: 0,
   })
@@ -644,7 +666,7 @@ function fitViewToExtent(extent, { animate = true } = {}) {
     map.getView().fit(box, {
       size,
       padding: [48, 48, 48, 48],
-      maxZoom: 20,
+      maxZoom: VIEW_MAX_ZOOM,
       duration: animate ? 450 : 0,
     })
   }
@@ -671,9 +693,11 @@ function buildOverlay(entry) {
   } else if (entry.geojson) {
     const features = readGeoJsonFeatures(entry.geojson)
     const source = new VectorSource({ features })
+    const labelField = String(entry.labelField || 'plot_id').trim()
     olLayer = new VectorLayer({
       source,
-      style: layerStyle(entry.ext),
+      style: layerStyle(entry.ext, { labelField }),
+      declutter: true,
     })
     if (features.length) extent3857 = normalizeExtent(source.getExtent())
   } else {
@@ -815,7 +839,7 @@ function ensureMap() {
       projection: VIEW_SRS,
       center: fromLonLat(DEFAULT_CENTER_LONLAT, VIEW_SRS),
       zoom: 15,
-      maxZoom: 20,
+      maxZoom: VIEW_MAX_ZOOM,
     }),
   })
   map.on('singleclick', onMapSingleClick)

@@ -9,10 +9,16 @@ import { markAlgorithmTreeDone } from '@/api/llmChat'
 import {
   collectAlgorithmOuts,
   normalizePendingPublications,
-  // publishPendingPublications, // 暂不用 output-references；改用 absolutePath + 旧 filePaths 导入
+  toProxiedArtifactUrl,
   uploadAlgorithmOutsToDataset,
+  uploadBoundaryPreview,
 } from '@/api/workflowOutputs'
+import { useMapPanel } from '@/components/map/context.js'
 import { t } from '@/i18n'
+
+const { openMap, removeLayer, layers } = useMapPanel()
+const NUMBERED_PREVIEW_LAYER_ID = 'workflow-numbered-boundary-preview'
+const ALIGNED_PREVIEW_LAYER_ID = 'workflow-aligned-boundary-preview'
 
 const props = defineProps({
   group: { type: Object, required: true },
@@ -27,34 +33,179 @@ const uploadProgress = ref(0)
 const uploadPhase = ref('')
 const uploadCount = ref(0)
 const eventId = ref('')
+/** 田间编号确认：流程临时暂停，不把未完成节点刷成 100% */
+const awaitingBoundaryInput = ref(false)
 let abortCtrl = null
+/** 避免同一边界预览在流式进度里重复上传 */
+let boundaryPreviewHandledKey = ''
+/** 上一次田间编号地图图层，对齐预览到来时移除 */
+let numberedPreviewLayerId = ''
+let previewChain = Promise.resolve()
+
+async function fetchJsonWithAuth(url) {
+  const raw = String(url || '').trim()
+  if (!raw) throw new Error('缺少预览地址')
+  const token = localStorage.getItem('token')
+  const response = await fetch(raw, {
+    headers: raw.startsWith('/api/') && token ? { Authorization: `Bearer ${token}` } : undefined,
+  })
+  if (!response.ok) throw new Error(`预览失败（${response.status}）`)
+  return response.json()
+}
+
+function dropMapLayer(id) {
+  const layerId = String(id || '').trim()
+  if (!layerId) return
+  removeLayer(layerId)
+}
+
+function dropNumberedPreview() {
+  dropMapLayer(numberedPreviewLayerId || NUMBERED_PREVIEW_LAYER_ID)
+  const stale = (layers.value || []).filter((item) => {
+    const name = String(item?.fileName || '')
+    return item?.id === NUMBERED_PREVIEW_LAYER_ID || name.includes('待编号')
+  })
+  stale.forEach((item) => dropMapLayer(item.id))
+  numberedPreviewLayerId = ''
+}
+
+async function openBoundaryFileOnMap(file, boundaryPreview, layerId) {
+  // 田间编号需要标 plot_id，优先矢量 GeoJSON，不走栅格地图服务
+  const candidates = [
+    file?.previewUrl,
+    file?.fileUrl,
+    toProxiedArtifactUrl(boundaryPreview?.url || ''),
+    toProxiedArtifactUrl(file?.sourceUrl || ''),
+  ]
+    .map((item) => String(item || '').trim())
+    .filter(Boolean)
+
+  let data = null
+  let lastError = null
+  for (const url of candidates) {
+    try {
+      data = await fetchJsonWithAuth(url)
+      break
+    } catch (error) {
+      lastError = error
+    }
+  }
+  if (!data) throw lastError || new Error('边界预览加载失败')
+
+  const id = String(layerId || '').trim()
+  openMap({
+    id,
+    fileName: file?.originalName || file?.name || boundaryPreview?.name || 'geojson',
+    ext: 'GeoJSON',
+    geojson: data,
+    mapUrl: '',
+    wmsUrl: '',
+    labelField: 'plot_id',
+  })
+  return id
+}
+
+function enqueuePreview(task) {
+  previewChain = previewChain.then(task, task)
+}
+
+async function handleWorkflowPreview(event, fallbackTaskId = '', kind = '') {
+  const inputRequest = event?.inputRequest || event?.raw?.inputRequest
+  const inputKind = String(kind || inputRequest?.kind || '')
+  if (inputKind !== 'boundary_numbering_rule' && inputKind !== 'aligned_boundary') return false
+
+  if (inputKind === 'boundary_numbering_rule') {
+    // 先标记暂停，避免流结束后把未完成节点刷成 100%
+    awaitingBoundaryInput.value = true
+  }
+  if (inputKind === 'aligned_boundary') {
+    awaitingBoundaryInput.value = false
+    dropNumberedPreview()
+  }
+
+  const boundaryPreview = event?.boundaryPreview || event?.raw?.boundaryPreview
+  const taskId = String(event?.taskId || event?.raw?.taskId || fallbackTaskId || '').trim()
+  const absolutePath = String(boundaryPreview?.absolutePath || '').trim()
+  if (!taskId || !absolutePath) return true
+
+  const key = `${inputKind}|${taskId}|${absolutePath}|${event?.boundaryRevision ?? event?.raw?.boundaryRevision ?? ''}`
+  if (key === boundaryPreviewHandledKey) return true
+  boundaryPreviewHandledKey = key
+
+  const aligned = inputKind === 'aligned_boundary'
+  try {
+    const file = await uploadBoundaryPreview({
+      taskId,
+      boundaryPreview,
+      signal: abortCtrl?.signal,
+      defaultName: aligned ? '对齐后的小区边界' : '待编号小区边界',
+      mapRole: aligned ? 'alignedBoundary' : 'numberedBoundary',
+    })
+    const files = [file]
+    const question = String(inputRequest?.question || '').trim()
+    if (question) files.question = question
+    emit('outputs', files)
+    const layerId = await openBoundaryFileOnMap(
+      file,
+      boundaryPreview,
+      aligned ? ALIGNED_PREVIEW_LAYER_ID : NUMBERED_PREVIEW_LAYER_ID,
+    )
+    if (!aligned) numberedPreviewLayerId = layerId || NUMBERED_PREVIEW_LAYER_ID
+  } catch (error) {
+    if (isAbortError(error)) return true
+    ElMessage.error(error?.message || error?.msg || '边界预览登记失败')
+  }
+  return true
+}
+
+function collectTreeNodes(node, bag = []) {
+  if (!node || typeof node !== 'object') return bag
+  bag.push(node)
+  const kids = Array.isArray(node.children) ? node.children : []
+  kids.forEach((child) => collectTreeNodes(child, bag))
+  return bag
+}
+
+function treeHasUnfinished(root) {
+  return collectTreeNodes(root).some(
+    (item) => item.status !== 'succeeded' && item.status !== 'failed',
+  )
+}
 
 const children = computed(() => props.group.algorithm?.children || [])
-const busy = computed(() => children.value.filter((item) => item.status !== 'succeeded').length)
+const treeNodes = computed(() => collectTreeNodes(props.group.algorithm))
+const busy = computed(() =>
+  treeNodes.value.filter((item) => item.status !== 'succeeded' && item.status !== 'failed').length,
+)
 const phase = computed(() => {
-  if (starting.value) return 'running'
+  if (starting.value || awaitingBoundaryInput.value) return 'running'
   const root = props.group.algorithm
   if (!root) return 'idle'
-  if (root.status === 'succeeded' || root.status === 'failed') return 'done'
-  const nodes = [root, ...children.value]
-  if (nodes.some((item) => item.status === 'running' || item.status === 'succeeded')) return 'running'
+  if (root.status === 'failed') return 'done'
+  if (treeHasUnfinished(root)) {
+    if (treeNodes.value.some((item) => item.status === 'running' || item.status === 'succeeded')) {
+      return 'running'
+    }
+    return 'idle'
+  }
+  if (root.status === 'succeeded') return 'done'
   return 'idle'
 })
 const summaryStatus = computed(() => {
   if (phase.value === 'idle') return 'idle'
-  if (children.value.some((item) => item.status === 'failed') || props.group.algorithm?.status === 'failed') {
+  if (treeNodes.value.some((item) => item.status === 'failed') || props.group.algorithm?.status === 'failed') {
     return 'failed'
   }
-  if (children.value.some((item) => item.status === 'running') || props.group.algorithm?.status === 'running' || starting.value) {
-    return 'running'
+  if (awaitingBoundaryInput.value || starting.value) return 'running'
+  if (treeNodes.value.some((item) => item.status === 'running')) return 'running'
+  if (treeNodes.value.length && treeNodes.value.every((item) => item.status === 'succeeded')) {
+    return 'succeeded'
   }
-  if (busy.value === 0 && children.value.length) return 'succeeded'
+  if (treeNodes.value.some((item) => item.status === 'succeeded')) return 'running'
   return 'pending'
 })
 const summaryProgress = computed(() => {
-  const root = props.group.algorithm
-  if (root?.status === 'succeeded' || summaryStatus.value === 'succeeded') return 100
-  const nodes = children.value.length ? children.value : root ? [root] : []
+  const nodes = treeNodes.value
   if (!nodes.length) return 0
   if (nodes.every((item) => item.status === 'succeeded')) return 100
   const total = nodes.reduce((sum, item) => {
@@ -65,19 +216,23 @@ const summaryProgress = computed(() => {
 })
 const summaryText = computed(() => {
   if (phase.value === 'idle') return t('workflow.notStarted')
-  if (props.group.algorithm?.status === 'succeeded' || summaryStatus.value === 'succeeded') {
+  if (awaitingBoundaryInput.value) {
+    return `${t('workflow.awaitingBoundary')} · ${summaryProgress.value}%`
+  }
+  if (summaryStatus.value === 'succeeded') {
     return `${t('workflow.allDone')} · ${summaryProgress.value}%`
   }
-  if (props.group.algorithm?.status === 'failed' || summaryStatus.value === 'failed') {
+  if (summaryStatus.value === 'failed') {
     return `${t('workflow.failed')} · ${summaryProgress.value}%`
   }
   if (phase.value === 'running') {
-    return `${t('workflow.branch', { busy: busy.value, total: children.value.length })} · ${summaryProgress.value}%`
+    return `${t('workflow.branch', { busy: busy.value, total: treeNodes.value.length })} · ${summaryProgress.value}%`
   }
-  return t('workflow.branch', { busy: busy.value, total: children.value.length })
+  return t('workflow.branch', { busy: busy.value, total: treeNodes.value.length })
 })
 const runLabel = computed(() => {
   if (phase.value === 'done') return t('workflow.done')
+  if (awaitingBoundaryInput.value) return t('workflow.awaitingBoundaryShort')
   if (phase.value === 'running') return t('workflow.running')
   return t('workflow.start')
 })
@@ -101,11 +256,23 @@ function clampProgress(value) {
   return Math.max(0, Math.min(100, Math.round(n)))
 }
 
-function syncNode(local, remote) {
+function indexAlgorithmNodes(node, map = new Map()) {
+  if (!node || typeof node !== 'object') return map
+  const id = String(node.id || '').trim()
+  if (id) map.set(id, node)
+  const kids = Array.isArray(node.children) ? node.children : []
+  kids.forEach((child) => indexAlgorithmNodes(child, map))
+  return map
+}
+
+function applyRemoteNodeState(local, remote) {
   if (!local || !remote) return
   local.status = remote.status || 'pending'
   local.progress = clampProgress(remote.progress)
   if (remote.description != null) local.description = remote.description
+  if (remote.stage != null) local.stage = remote.stage
+  if (remote.message != null) local.message = remote.message
+  if (remote.operation != null) local.operation = remote.operation
   if ('outs' in remote) local.outs = remote.outs
 
   const remoteInputs = Array.isArray(remote.inputs) ? remote.inputs : []
@@ -115,12 +282,41 @@ function syncNode(local, remote) {
     if (!lInput) return
     if ('value' in rInput) lInput.value = rInput.value
   })
+}
 
-  const remoteKids = Array.isArray(remote.children) ? remote.children : []
-  const localKids = Array.isArray(local.children) ? local.children : []
-  remoteKids.forEach((rChild, index) => {
-    const lChild = localKids.find((item) => item.id === rChild.id) || localKids[index]
-    if (lChild) syncNode(lChild, rChild)
+function findLocalNodeForRemote(localRoot, localMap, remote) {
+  const id = String(remote?.id || '').trim()
+  if (id && localMap.has(id)) return localMap.get(id)
+  const operation = String(remote?.operation || '').trim()
+  if (!operation) return null
+  const matched = collectTreeNodes(localRoot).filter(
+    (item) => String(item.operation || '').trim() === operation,
+  )
+  return matched.length === 1 ? matched[0] : null
+}
+
+/** 按节点 id/operation 同步进度，禁止按 children 下标错配（避免把对齐节点刷成 100%） */
+function syncNode(localRoot, remoteRoot) {
+  if (!localRoot || !remoteRoot) return
+  const localMap = indexAlgorithmNodes(localRoot)
+  const remoteList = collectTreeNodes(remoteRoot)
+
+  console.log(
+    '%c[workflow] stream algorithm progress',
+    'color:#69b1ff;font-weight:700',
+    remoteList.map((item) => ({
+      id: item.id,
+      name: item.name,
+      operation: item.operation || '',
+      status: item.status || 'pending',
+      progress: item.progress ?? 0,
+      stage: item.stage || '',
+    })),
+  )
+
+  remoteList.forEach((remote) => {
+    const local = findLocalNodeForRemote(localRoot, localMap, remote)
+    if (local) applyRemoteNodeState(local, remote)
   })
 }
 
@@ -142,9 +338,8 @@ async function resolvePendingPublications(pendingList = [], runEventId = '') {
         snapshot?.progress?.pendingPublications ??
         snapshot?.progress?.pendingPublication,
     )
-    console.log('[workflow] snapshot pendingPublications', publications)
-  } catch (error) {
-    console.warn('[workflow] fetch snapshot failed', error)
+  } catch {
+    // 快照失败时沿用已有 pendingList
   }
   return publications
 }
@@ -160,18 +355,6 @@ async function publishOutputs(root, pendingList = [], runEventId = '', taskId = 
   const resolvedTaskId =
     String(taskId || '') ||
     String(publications.find((item) => item?.taskId)?.taskId || '')
-  console.log('[workflow] publish structure dump', {
-    taskId: resolvedTaskId || null,
-    algorithmOuts: treeOuts,
-    pendingPublications: publications,
-    rootOuts: root?.outs,
-    childrenOuts: (root?.children || []).map((item) => ({
-      id: item.id,
-      name: item.name,
-      outs: item.outs,
-    })),
-  })
-
   // plotPhotoSet → output-folders 得 folderId；同任务 geojson → outputs+relatedFileId+dates
   uploadCount.value =
     publications.reduce((sum, pub) => sum + (Array.isArray(pub?.outputs) ? pub.outputs.length : 0), 0) ||
@@ -198,6 +381,14 @@ async function publishOutputs(root, pendingList = [], runEventId = '', taskId = 
     uploadProgress.value = 0
     uploadCount.value = 0
   }
+}
+
+function isAbortError(error) {
+  if (!error) return false
+  if (error.name === 'AbortError') return true
+  if (error.code === 20) return true // DOMException.ABORT_ERR
+  const message = String(error.message || error || '')
+  return /aborted|BodyStreamBuffer was aborted/i.test(message)
 }
 
 function stop() {
@@ -246,24 +437,21 @@ async function start() {
   stop()
   resetNode(root)
   starting.value = true
+  awaitingBoundaryInput.value = false
   eventId.value = ''
+  boundaryPreviewHandledKey = ''
+  previewChain = Promise.resolve()
   abortCtrl = new AbortController()
 
   try {
     let workflowTask = props.group?.workflowTask || null
-    console.log('[workflow] group keys', props.group ? Object.keys(props.group) : null)
-    console.log('[workflow] group.workflowTask (raw)', workflowTask)
-    console.log('[workflow] group.workflowTaskUrl', props.group?.workflowTaskUrl || null)
 
     if (!workflowTask?.startUrl && props.group?.workflowTaskUrl) {
       workflowTask = await fetchWorkflowTask(props.group.workflowTaskUrl)
-      console.log('[workflow] fetched workflowTask', workflowTask)
     }
 
     const startUrl = workflowTask?.startUrl || ''
     const projectId = workflowTask?.body?.projectId || props.group?.projectId || ''
-    console.log('[workflow] workflowTask.startUrl', startUrl)
-    console.log('[workflow] workflowTask.body.projectId', projectId)
 
     if (!projectId) {
       throw new Error('缺少 workflowTask.body.projectId，无法创建任务')
@@ -273,20 +461,8 @@ async function start() {
     }
 
     const selectedInputs = collectSelectedInputs(root, props.group?.workflow)
-    console.log('[workflow] selected inputs', selectedInputs)
     const recalculate = selectedInputs.recalculate
-    if (recalculate != null && recalculate !== '') {
-      console.log('[workflow] recalculate', recalculate)
-    }
 
-    console.log('[workflow] register task before run', {
-      sessionId: props.sessionId,
-      algorithmId: root.id,
-      algorithmName: root.name,
-      startUrl,
-      projectId,
-      selectedInputKeys: Object.keys(selectedInputs),
-    })
     const queued = await registerQueuedTask({
       sessionId: props.sessionId,
       algorithm: root,
@@ -296,8 +472,6 @@ async function start() {
       selectedInputs,
     })
     const taskId = String(queued?.id || '')
-    console.log('[workflow] /api/tasks response id', taskId)
-    console.log('[workflow] queued task output', queued)
 
     emit('run-start', props.group)
 
@@ -310,16 +484,6 @@ async function start() {
     if (recalculate != null && recalculate !== '') {
       runBody.recalculate = String(recalculate)
     }
-    console.log('[workflow] start run body', runBody)
-    console.log('[workflow] start run', {
-      id: root.id,
-      name: root.name,
-      taskId,
-      startUrl,
-      inputKeys: Object.keys(selectedInputs),
-      recalculate: runBody.recalculate || null,
-      children: (root.children || []).map((item) => item.id),
-    })
     let pendingPublications = []
     let runStatus = ''
     await streamAgentRun({
@@ -330,22 +494,16 @@ async function start() {
       startUrl,
       signal: abortCtrl.signal,
       onEvent: (event) => {
-        console.log('[workflow] onEvent', event.type, {
-          eventId: event.eventId,
-          status: event.status,
-          error: event.error,
-          rootStatus: event.algorithm?.status,
-          rootProgress: event.algorithm?.progress,
-          pendingPublicationCount: event.pendingPublications?.length || 0,
-        })
         if (event.type === 'progress') {
           if (event.eventId) eventId.value = event.eventId
           if (event.status) runStatus = event.status
           if (event.algorithm) syncNode(root, event.algorithm)
           const nextPending = normalizePendingPublications(event.pendingPublications)
-          if (nextPending.length) {
-            pendingPublications = nextPending
-            console.log('[workflow] pendingPublications', pendingPublications)
+          if (nextPending.length) pendingPublications = nextPending
+          // 田间编号 / 对齐边界：登记预览并上图；对齐时先移除上一次编号预览
+          const inputKind = String(event?.inputRequest?.kind || event?.raw?.inputRequest?.kind || '')
+          if (inputKind === 'boundary_numbering_rule' || inputKind === 'aligned_boundary') {
+            enqueuePreview(() => handleWorkflowPreview(event, taskId, inputKind))
           }
           return
         }
@@ -359,20 +517,22 @@ async function start() {
         }
       },
     })
-    console.log('[workflow] run finished', {
-      status: runStatus,
-      eventId: eventId.value,
-      pendingPublicationCount: pendingPublications.length,
-      pendingPublications,
-    })
-    await publishOutputs(root, pendingPublications, eventId.value, taskId)
+    await previewChain
+    // 等待田间编号时只登记已落盘成果，不把未完成节点刷成 100%
+    if (pendingPublications.length) {
+      await publishOutputs(root, pendingPublications, eventId.value, taskId)
+    }
+    if (awaitingBoundaryInput.value || treeHasUnfinished(root)) {
+      starting.value = false
+      return
+    }
     if (root.status !== 'failed') {
       markAlgorithmTreeDone(root)
       emit('run-done', props.group)
     }
   } catch (error) {
-    console.error('[workflow] run failed', error)
-    if (error?.name === 'AbortError') return
+    // 组件卸载 / 重新开跑时主动 abort，不算失败
+    if (isAbortError(error)) return
     const message = error?.message || error?.msg || t('workflow.runFailed')
     if (!error?.payload && !error?.response) ElMessage.error(message)
     if (root.status === 'pending') root.status = 'failed'

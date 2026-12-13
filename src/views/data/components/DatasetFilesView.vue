@@ -51,6 +51,14 @@ const previewTableRows = computed(() => {
   return rows.slice(0, TABLE_PREVIEW_LIMIT)
 })
 
+const previewHeaderRow = computed(() => previewTableRows.value[0] || [])
+const previewBodyRows = computed(() => previewTableRows.value.slice(1))
+const previewHasMeta = computed(
+  () =>
+    Boolean(preview.value.sheetName) ||
+    (Boolean(preview.value.truncated) && preview.value.totalRows > 0),
+)
+
 const canManage = computed(() => {
   const me = String(localStorage.getItem('userId') || '')
   return me && String(props.dataset?.ownerId || '') === me
@@ -339,7 +347,13 @@ defineExpose({ reload: loadFiles })
 
     <Teleport to="body">
       <div v-if="preview.open" class="lightbox" @click.self="closePreview">
-        <div class="lightbox-panel" :class="{ wide: preview.kind === 'table' || preview.kind === 'pdf' }">
+        <div
+          class="lightbox-panel"
+          :class="{
+            wide: preview.kind === 'table' || preview.kind === 'pdf',
+            'table-mode': preview.kind === 'table',
+          }"
+        >
           <header>
             <strong>{{ preview.name }}</strong>
             <button type="button" @click="closePreview">{{ t('data.closePreview') }}</button>
@@ -354,8 +368,8 @@ defineExpose({ reload: loadFiles })
             :title="preview.name"
           />
 
-          <div v-else-if="preview.kind === 'table'" class="table-wrap">
-            <div class="table-meta">
+          <div v-else-if="preview.kind === 'table'" class="table-wrap" :class="{ 'has-meta': previewHasMeta }">
+            <div v-if="previewHasMeta" class="table-meta">
               <p v-if="preview.sheetName" class="tip">{{ t('data.previewSheet', { name: preview.sheetName }) }}</p>
               <p v-if="preview.truncated && !preview.showAll" class="tip">
                 {{ t('data.previewTruncated', { total: preview.totalRows }) }}
@@ -367,9 +381,14 @@ defineExpose({ reload: loadFiles })
               </p>
             </div>
             <table>
+              <thead v-if="previewHeaderRow.length">
+                <tr>
+                  <th v-for="(cell, cellIndex) in previewHeaderRow" :key="`h-${cellIndex}`">{{ cell }}</th>
+                </tr>
+              </thead>
               <tbody>
-                <tr v-for="(row, rowIndex) in previewTableRows" :key="rowIndex" :class="{ head: rowIndex === 0 }">
-                  <td v-for="(cell, cellIndex) in row" :key="`${rowIndex}-${cellIndex}`">{{ cell }}</td>
+                <tr v-for="(row, rowIndex) in previewBodyRows" :key="`r-${rowIndex}`">
+                  <td v-for="(cell, cellIndex) in row" :key="`r-${rowIndex}-${cellIndex}`">{{ cell }}</td>
                 </tr>
               </tbody>
             </table>
@@ -527,6 +546,11 @@ li {
   width: min(1100px, 100%);
 }
 
+.lightbox-panel.table-mode {
+  overflow: hidden;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
 .lightbox-panel header {
   display: flex;
   gap: 12px;
@@ -574,6 +598,8 @@ li {
 }
 
 .table-wrap {
+  min-width: 0;
+  width: 100%;
   overflow: auto;
   max-height: calc(86vh - 90px);
   border: 1px solid rgba(140, 220, 175, 0.18);
@@ -587,7 +613,7 @@ li {
   gap: 6px 14px;
   position: sticky;
   top: 0;
-  z-index: 2;
+  z-index: 3;
   padding: 8px 10px;
   background: rgba(8, 40, 30, 0.96);
 }
@@ -609,12 +635,15 @@ li {
 .table-wrap table {
   width: max-content;
   min-width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   color: #edfff6;
   font-size: 12px;
 }
 
+.table-wrap th,
 .table-wrap td {
+  box-sizing: border-box;
   max-width: 240px;
   padding: 8px 10px;
   border-bottom: 1px solid rgba(140, 220, 175, 0.12);
@@ -622,17 +651,24 @@ li {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: left;
+  vertical-align: middle;
 }
 
-.table-wrap tr.head td {
+.table-wrap thead th {
   position: sticky;
   top: 0;
+  z-index: 2;
   color: #8dffc8;
   background: rgba(8, 40, 30, 0.96);
   font-weight: 700;
 }
 
-.table-wrap tr:nth-child(even) td {
+.table-wrap.has-meta thead th {
+  top: 36px;
+}
+
+.table-wrap tbody tr:nth-child(even) td {
   background: rgba(3, 18, 14, 0.35);
 }
 

@@ -172,6 +172,8 @@ export default {
   'workflow.summary': '任务执行与状态管理',
   'workflow.branch': '{busy}/{total} 个分支正在处理',
   'workflow.allDone': '全部分支已完成',
+  'workflow.awaitingBoundary': '等待田间编号确认',
+  'workflow.awaitingBoundaryShort': '等待输入',
   'workflow.params': '输入参数',
   'workflow.files': '文件选择',
   'workflow.choose': '请选择',

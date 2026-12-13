@@ -27,6 +27,10 @@ const showProgress = computed(() => status.value === 'running' || status.value =
 const caption = computed(() => {
   const node = props.node
   const pct = progressPct.value
+  const stage = String(node.stage || '')
+  if (stage === 'awaiting_boundary_confirmation') {
+    return node.message || t('workflow.awaitingBoundary')
+  }
   if (status.value === 'running') return `${t('workflow.running')} · ${pct}%`
   if (status.value === 'succeeded') return `${t('workflow.succeeded')} · ${pct || 100}%`
   if (status.value === 'failed') return `${t('workflow.failed')}${pct ? ` · ${pct}%` : ''}`
