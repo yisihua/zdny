@@ -1,31 +1,44 @@
 <script setup>
+import { computed, watch } from 'vue'
 import { t } from '@/i18n'
+import { canShowPage } from '../permissions.js'
 
-defineProps({
+const props = defineProps({
   active: { type: String, required: true },
 })
 
-defineEmits(['change'])
+const emit = defineEmits(['change'])
 
 const items = [
-  { id: 'role', key: 'system.role' },
-  { id: 'user', key: 'system.user' },
-  { id: 'team', key: 'system.team' },
-  { id: 'project', key: 'system.project' },
-  { id: 'permission', key: 'system.permission' },
-  { id: 'service', key: 'system.service' },
-  { id: 'resource', key: 'system.resource' },
-  { id: 'sessionLog', key: 'system.sessionLog' },
-  { id: 'config', key: 'system.config' },
-  { id: 'queue', key: 'system.queue' },
-  { id: 'task', key: 'system.task' },
+  { id: 'role', key: 'system.role', code: 'page:system.role' },
+  { id: 'user', key: 'system.user', code: 'page:system.user' },
+  { id: 'team', key: 'system.team', code: 'page:system.team' },
+  { id: 'project', key: 'system.project', code: 'page:system.project' },
+  { id: 'permission', key: 'system.permission', code: 'page:system.permission' },
+  { id: 'algorithmConfig', key: 'system.algorithmConfig', code: 'page:system.algorithm' },
+  { id: 'resource', key: 'system.resource', code: 'page:system.resource' },
+  { id: 'sessionLog', key: 'system.sessionLog', code: 'page:system.sessionLog' },
+  { id: 'config', key: 'system.config', code: 'page:system.config' },
+  { id: 'queue', key: 'system.queue', code: 'page:system.queue' },
+  { id: 'task', key: 'system.task', code: 'page:system.task' },
 ]
+
+const visibleItems = computed(() => items.filter((item) => canShowPage(item.code)))
+
+watch(
+  visibleItems,
+  (list) => {
+    if (!list.length || list.some((item) => item.id === props.active)) return
+    emit('change', list[0].id)
+  },
+  { immediate: true },
+)
 </script>
 
 <template>
   <nav class="nav" :aria-label="t('system.aria')">
     <button
-      v-for="item in items"
+      v-for="item in visibleItems"
       :key="item.id"
       type="button"
       :class="{ 'is-active': item.id === active }"

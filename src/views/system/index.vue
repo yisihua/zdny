@@ -7,6 +7,7 @@ import TeamPanel from './components/TeamPanel.vue'
 import ProjectPanel from './components/ProjectPanel.vue'
 import PermissionPanel from './components/PermissionPanel.vue'
 import ServicePanel from './components/ServicePanel.vue'
+import AlgorithmConfigPanel from './components/AlgorithmConfigPanel.vue'
 import ResourcePanel from './components/ResourcePanel.vue'
 import SessionLogPanel from './components/SessionLogPanel.vue'
 import ConfigPanel from './components/ConfigPanel.vue'
@@ -55,6 +56,7 @@ function removeService(id) {
       @toggle="toggleService"
       @remove="removeService"
     />
+    <AlgorithmConfigPanel v-else-if="active === 'algorithmConfig'" />
     <ResourcePanel v-else-if="active === 'resource'" />
     <SessionLogPanel v-else-if="active === 'sessionLog'" />
     <ConfigPanel v-else-if="active === 'config'" />

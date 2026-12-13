@@ -12,6 +12,7 @@ import {
   registerAccount,
   resetPassword,
 } from '@/api/auth'
+import { applyCurrentUser, firstVisiblePath } from '@/views/system/permissions.js'
 import { locale, t } from '@/i18n'
 
 const router = useRouter()
@@ -293,12 +294,13 @@ async function onSubmit() {
     try {
       const me = await getCurrentUser()
       if (me) localStorage.setItem('user', JSON.stringify(me))
+      applyCurrentUser(me)
     } catch {
-      // Token 已保存；资料拉取失败不阻断进入系统
+      applyCurrentUser(null)
     }
 
     ElMessage.success(t('login.ok'))
-    router.replace('/agent')
+    router.replace(firstVisiblePath())
 
   } catch {
     await loadCaptcha()

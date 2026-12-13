@@ -866,7 +866,7 @@ export async function uploadBoundaryPreview({
       kind: 'map',
       title: name,
       mapRole,
-      labelField: 'plot_id',
+      labelField: 'plot_name',
     },
     uploadOk: true,
   }
@@ -1123,6 +1123,41 @@ export function normalizePendingPublications(raw) {
   if (Array.isArray(raw)) return raw.filter((item) => item && typeof item === 'object')
   if (typeof raw === 'object') return [raw]
   return []
+}
+
+/**
+ * 只读 pendingPublications[].outputs[]。
+ * algorithm.outs 为空时成果仍在这里（如植株高程 TIFF）。
+ */
+export function pendingPublicationRecords(source) {
+  const records = []
+  const seen = new Set()
+
+  const take = (node, depth) => {
+    if (!node || typeof node !== 'object' || depth > 5) return
+    const lists = [
+      ...normalizePendingPublications(node.pendingPublications),
+      ...normalizePendingPublications(node.pendingPublication),
+    ]
+    lists.forEach((pub) => {
+      const outputs = (Array.isArray(pub?.outputs) ? pub.outputs : []).filter(
+        (output) => output && typeof output === 'object',
+      )
+      if (!outputs.length) return
+      const key = outputs
+        .map((output) => output.registrationKey || output.absolutePath || output.filename || output.name)
+        .join('|')
+      if (seen.has(key)) return
+      seen.add(key)
+      records.push({ ...pub, outputs })
+    })
+    ;['data', 'result', 'progress', 'execution'].forEach((field) => {
+      if (node[field] && typeof node[field] === 'object') take(node[field], depth + 1)
+    })
+  }
+
+  take(source, 0)
+  return records
 }
 
 function toPlatformApiPath(url, taskId) {

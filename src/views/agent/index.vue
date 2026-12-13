@@ -20,6 +20,7 @@ import {
 } from '@/api/session'
 import {
   applyWorkflowCompletionToMessages,
+  fetchWorkflowTask,
   llmSessionId,
   markAlgorithmTreeDone,
   parseAlgorithmGroupMessage,
@@ -32,6 +33,8 @@ import {
   serializeWorkflowRunMessage,
   streamSessionChat,
 } from '@/api/llmChat'
+import { fetchAgentRunSnapshot, fetchWorkflowTaskSnapshot, mergeAlgorithmProgress } from '@/api/agentRun'
+import { pendingPublicationRecords, uploadAlgorithmOutsToDataset } from '@/api/workflowOutputs'
 import { createPlotForm, plotChoice, plotResult } from './plot.js'
 import {
   isSessionPinned,
@@ -96,9 +99,37 @@ function mapGroup(item) {
   }
 }
 
+function outputFileToken(file) {
+  const filename = String(file?.filename || '').trim().toLowerCase()
+  const original = String(file?.originalName || '').trim().toLowerCase()
+  const title = String(file?.presentation?.title || file?.name || '').trim().toLowerCase()
+  const named = [filename, original].find((value) => value.includes('.'))
+  return named || title || filename || original
+}
+
+function outputsSignature(files) {
+  return (Array.isArray(files) ? files : [])
+    .map(outputFileToken)
+    .filter(Boolean)
+    .sort()
+    .join('\n')
+}
+
+function dedupeOutputMessages(list) {
+  const seen = new Set()
+  return (Array.isArray(list) ? list : []).filter((item) => {
+    if (item?.type !== 'outputs') return true
+    const signature = outputsSignature(item.files)
+    if (!signature || seen.has(signature)) return false
+    seen.add(signature)
+    return true
+  })
+}
+
 const displayMessages = computed(() => {
   const extras = localExtras.value[activeId.value] || []
-  return extras.length ? [...messages.value, ...extras] : messages.value
+  const list = extras.length ? [...messages.value, ...extras] : messages.value
+  return dedupeOutputMessages(list)
 })
 
 function toUiMessage(item) {
@@ -145,6 +176,8 @@ function toUiMessage(item) {
     if (runInfo) {
       return {
         ...base,
+        type: 'workflow_run',
+        taskId: String(runInfo.taskId || ''),
         content: runInfo.text || `开始运行：${runInfo.name || '工作流'}`,
       }
     }
@@ -281,10 +314,157 @@ async function loadMessages(sessionId) {
       return String(a.id).localeCompare(String(b.id))
     })
     messages.value = applyWorkflowCompletionToMessages(sorted)
+    void restoreOpenedWorkflows(sessionId, messages.value)
   } catch {
     messages.value = []
   } finally {
     loadingMessages.value = false
+  }
+}
+
+function outputIdentityKeys(output) {
+  return [
+    output?.registrationKey,
+    output?.absolutePath,
+    output?.filename,
+    output?.originalName,
+    output?.name,
+    output?.presentation?.title,
+  ]
+    .map((value) => String(value || '').trim())
+    .filter(Boolean)
+}
+
+function knownOutputKeys(list) {
+  const keys = new Set()
+  ;(Array.isArray(list) ? list : []).forEach((item) => {
+    if (item?.type !== 'outputs') return
+    ;(item.files || []).forEach((file) => {
+      outputIdentityKeys(file).forEach((value) => keys.add(value))
+    })
+  })
+  return keys
+}
+
+function pendingPublicationsToRegister(snapshot, known, taskId = '') {
+  const resolvedTaskId = String(
+    taskId || snapshot?.taskId || snapshot?.algorithm?.platformTaskId || '',
+  ).trim()
+  return pendingPublicationRecords(snapshot)
+    .map((pub) => ({
+      ...pub,
+      taskId: String(pub?.taskId || resolvedTaskId),
+      outputs: (Array.isArray(pub?.outputs) ? pub.outputs : []).filter((output) => {
+        const keys = outputIdentityKeys(output)
+        if (!keys.length) return false
+        return !keys.some((key) => known.has(key))
+      }),
+    }))
+    .filter((pub) => pub.outputs.length)
+}
+
+async function resolveWorkflowTaskId(group) {
+  const direct = String(
+    group?.taskId || group?.workflowTask?.taskId || group?.algorithm?.platformTaskId || '',
+  ).trim()
+  if (direct) return direct
+  const url = group?.workflowTaskUrl || group?.workflow?.workflowTaskUrl || ''
+  if (!url) return ''
+  try {
+    const task = await fetchWorkflowTask(url)
+    return String(task?.taskId || task?.id || '').trim()
+  } catch {
+    return ''
+  }
+}
+
+async function loadWorkflowSnapshot(group, taskId) {
+  let snapshot = null
+  const numericTaskId = /^\d+$/.test(String(taskId || '')) ? String(taskId) : ''
+  if (numericTaskId) {
+    try {
+      snapshot = await fetchWorkflowTaskSnapshot(numericTaskId)
+    } catch (error) {
+      console.warn('[workflow-task] snapshot failed', numericTaskId, error)
+    }
+  }
+  if (pendingPublicationRecords(snapshot).length) return snapshot
+
+  const eventId = String(group?.algorithm?.id || group?.id || '').trim()
+  if (!eventId.startsWith('plan_')) return snapshot
+  try {
+    const run = await fetchAgentRunSnapshot(eventId)
+    if (pendingPublicationRecords(run).length || !snapshot) return run
+  } catch (error) {
+    console.warn('[workflow-task] agent-run snapshot failed', eventId, error)
+  }
+  return snapshot
+}
+
+async function restoreOpenedWorkflows(sessionId, list) {
+  const cards = (Array.isArray(list) ? list : []).filter((item) => item?.type === 'workflow' && item.group)
+  if (!cards.length) return
+
+  let current = null
+  list.forEach((item) => {
+    if (item?.type === 'workflow') current = item
+    const taskId = String(item?.taskId || '').trim()
+    if (item?.type === 'workflow_run' && taskId && current?.group && !current.group.taskId) {
+      current.group.taskId = taskId
+    }
+  })
+
+  const known = knownOutputKeys(list)
+  for (const card of cards) {
+    if (activeId.value !== sessionId) return
+    const hintedTaskId = await resolveWorkflowTaskId(card.group)
+    try {
+      const snapshot = await loadWorkflowSnapshot(card.group, hintedTaskId)
+      if (activeId.value !== sessionId || !snapshot) continue
+      const taskId = String(
+        snapshot.taskId || snapshot.algorithm?.platformTaskId || hintedTaskId || '',
+      ).trim()
+      if (taskId) card.group.taskId = taskId
+      const remote = snapshot.algorithm || snapshot.progress?.algorithm
+      if (remote) mergeAlgorithmProgress(card.group.algorithm, remote)
+      else if (String(snapshot.status || '').toLowerCase() === 'succeeded') {
+        markAlgorithmTreeDone(card.group.algorithm)
+      } else if (snapshot.status) {
+        card.group.algorithm.status = String(snapshot.status).toLowerCase() === 'failed' ? 'failed' : 'running'
+        if (snapshot.progress != null) card.group.algorithm.progress = Number(snapshot.progress) || 0
+      }
+
+      const publications = pendingPublicationsToRegister(snapshot, known, taskId)
+      const outputs = publications.flatMap((pub) => pub.outputs || [])
+      console.log('[workflow-task] pendingPublications.outputs', {
+        taskId: taskId || null,
+        count: outputs.length,
+        files: outputs.map((output) => ({
+          filename: output.filename || output.name,
+          title: output.presentation?.title || '',
+          absolutePath: output.absolutePath || '',
+          dataType: output.dataType || '',
+          module: output.module || '',
+          registrationKey: output.registrationKey || '',
+        })),
+      })
+      if (!publications.length || !taskId || activeId.value !== sessionId) continue
+      // 与工作流跑完后相同：POST /api/tasks/{taskId}/outputs，文件取 pendingPublications[].outputs
+      const files = await uploadAlgorithmOutsToDataset(card.group.algorithm, undefined, {
+        pendingPublications: publications,
+        taskId,
+      })
+      if (activeId.value !== sessionId || !files?.length) continue
+      files.forEach((file) => {
+        ;['registrationKey', 'absolutePath'].forEach((field) => {
+          const value = String(file?.[field] || '').trim()
+          if (value) known.add(value)
+        })
+      })
+      await onWorkflowOutputs(card.id, files)
+    } catch (error) {
+      console.warn('[workflow-task] restore failed', hintedTaskId, error)
+    }
   }
 }
 
@@ -769,6 +949,11 @@ async function onWorkflowRunDone(workflowId, group) {
 async function onWorkflowOutputs(_workflowId, files) {
   const sessionId = activeId.value
   if (!sessionId || !Array.isArray(files) || !files.length) return
+  const signature = outputsSignature(files)
+  const shown = [...messages.value, ...(localExtras.value[sessionId] || [])]
+  if (signature && shown.some((item) => item?.type === 'outputs' && outputsSignature(item.files) === signature)) {
+    return
+  }
   // 中间产物不代表工作流结束；完成只由 run-done / workflow_done 标记
   // 整包保存：files 展示项 + imports 接口原始回调
   const question = String(files.question || '').trim()

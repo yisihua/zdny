@@ -18,6 +18,7 @@ import {
 import { toProxiedArtifactUrl } from '@/api/workflowOutputs'
 import { useMapPanel } from '@/components/map/context.js'
 import { t } from '@/i18n'
+import { hasPermission } from '@/views/system/permissions.js'
 
 function isGeoJsonFile(file) {
   const ext = fileExt(file)
@@ -192,7 +193,8 @@ const downloadableIds = computed(() => {
   return ids
 })
 
-const canDownloadAll = computed(() => downloadableIds.value.length > 0)
+const allowDownload = computed(() => hasPermission('file:download'))
+const canDownloadAll = computed(() => allowDownload.value && downloadableIds.value.length > 0)
 
 function hasFileUrl(file) {
   return Boolean(file?.url || file?.sourceUrl || file?.fileUrl || file?.previewUrl)
@@ -491,6 +493,7 @@ onBeforeUnmount(closePreview)
             <el-icon><View /></el-icon>{{ t('data.preview') }}
           </button>
           <button
+            v-if="allowDownload"
             type="button"
             class="download"
             :disabled="downloadingId === String(file.id || file.name) || !canDownloadFile(file)"

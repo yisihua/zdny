@@ -1,5 +1,12 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 import MainLayout from '@/layouts/MainLayout.vue'
+import { canShowPage } from '@/views/system/permissions.js'
+
+const pageCodeByRoute = {
+  agent: 'page:agent',
+  data: 'page:data',
+  system: 'page:system',
+}
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -44,8 +51,12 @@ const router = createRouter({
 
 router.beforeEach((to) => {
   if (to.meta.public || to.name === 'login') return true
-  if (localStorage.getItem('token')) return true
-  return { name: 'login' }
+  if (!localStorage.getItem('token')) return { name: 'login' }
+  const code = pageCodeByRoute[to.name]
+  if (!code || canShowPage(code)) return true
+  const fallback = Object.keys(pageCodeByRoute).find((name) => canShowPage(pageCodeByRoute[name]))
+  if (fallback && fallback !== to.name) return { name: fallback }
+  return true
 })
 
 export default router

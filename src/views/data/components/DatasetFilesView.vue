@@ -14,9 +14,11 @@ import {
 } from '@/api/dataset'
 import { useMapPanel } from '@/components/map/context.js'
 import { t } from '@/i18n'
+import { hasPermission } from '@/views/system/permissions.js'
 import '@/styles/system-dialog.css'
 
 const { openMap } = useMapPanel()
+const allowDownload = computed(() => hasPermission('file:download'))
 
 const props = defineProps({
   dataset: { type: Object, required: true },
@@ -332,7 +334,7 @@ defineExpose({ reload: loadFiles })
             >
               <el-icon><View /></el-icon>{{ t('data.preview') }}
             </button>
-            <button type="button" :disabled="downloadingId === String(row.id)" @click="onDownload(row)">
+            <button v-if="allowDownload" type="button" :disabled="downloadingId === String(row.id)" @click="onDownload(row)">
               <el-icon><Download /></el-icon>{{ t('data.download') }}
             </button>
             <button v-if="canManage" type="button" @click="onRemove(row)">

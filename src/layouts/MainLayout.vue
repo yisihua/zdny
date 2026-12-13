@@ -1,11 +1,14 @@
 <script setup>
-import { computed, provide, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onMounted, provide, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import AppHead from '@/components/head/index.vue'
 import MapPanel from '@/components/map/MapPanel.vue'
 import { mapPanelKey } from '@/components/map/context.js'
+import { getCurrentUser } from '@/api/auth'
+import { applyCurrentUser, canShowPage, firstVisiblePath } from '@/views/system/permissions.js'
 
 const route = useRoute()
+const router = useRouter()
 const layers = ref([])
 const cover = ref(false)
 const fitLayerId = ref('')
@@ -13,6 +16,25 @@ const fitLayerId = ref('')
 const mapOpen = computed(() => layers.value.length > 0)
 /** 系统管理等自管高度的页面：外层不滚动，避免右侧出现整页滚动条 */
 const fillMain = computed(() => ['system', 'agent', 'data'].includes(String(route.name || '')))
+
+const pageCodeByRoute = {
+  agent: 'page:agent',
+  data: 'page:data',
+  system: 'page:system',
+}
+
+onMounted(async () => {
+  if (!localStorage.getItem('token')) return
+  try {
+    const me = await getCurrentUser()
+    if (me) localStorage.setItem('user', JSON.stringify(me))
+    applyCurrentUser(me)
+  } catch {
+    return
+  }
+  const code = pageCodeByRoute[route.name]
+  if (code && !canShowPage(code)) router.replace(firstVisiblePath())
+})
 
 function layerDupeKey(item) {
   if (item?.wmsUrl) return `wms:${item.wmsUrl}`

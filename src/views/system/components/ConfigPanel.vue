@@ -34,13 +34,6 @@ const SETTING_META = [
     unitKey: 'system.configUnitPercent',
   },
   {
-    key: 'task.max-concurrency',
-    labelKey: 'system.configMaxConcurrency',
-    min: 1,
-    max: 64,
-    unitKey: '',
-  },
-  {
     key: 'task.timeout-seconds',
     labelKey: 'system.configTimeout',
     min: 1,

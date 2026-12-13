@@ -122,12 +122,15 @@ export function parseAlgorithmGroupMessage(content) {
 /** 写入会话：工作流开始运行 */
 export function serializeWorkflowRunMessage(group) {
   const name = group?.name || group?.algorithm?.name || '工作流'
-  return JSON.stringify({
+  const taskId = String(group?.taskId || '').trim()
+  const payload = {
     type: 'workflow_run',
     name,
     text: `开始运行：${name}`,
     at: new Date().toISOString(),
-  })
+  }
+  if (taskId) payload.taskId = taskId
+  return JSON.stringify(payload)
 }
 
 export function parseWorkflowRunMessage(content) {
@@ -253,6 +256,7 @@ const WORKFLOW_OUTPUT_KEYS = [
   'presentation',
   'absolutePath',
   'rootAbsolutePath',
+  'registrationKey',
 ]
 
 function pickWorkflowOutputFile(file, importHit = null) {

@@ -1,8 +1,9 @@
 <script setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { Delete, Download, MapLocation } from '@element-plus/icons-vue'
 import { canLoadMap } from '../records.js'
 import { t } from '@/i18n'
+import { hasPermission } from '@/views/system/permissions.js'
 
 defineProps({
   rows: { type: Array, required: true },
@@ -12,6 +13,7 @@ defineProps({
 defineEmits(['load', 'download', 'remove'])
 
 const checked = ref([])
+const allowDownload = computed(() => hasPermission('file:download'))
 
 function toggle(id) {
   checked.value = checked.value.includes(id)
@@ -36,7 +38,7 @@ function when(row) {
       </div>
       <div class="ops">
         <button v-if="canLoadMap(row.ext)" type="button" @click="$emit('load', row)"><el-icon><MapLocation /></el-icon>{{ t('data.load') }}</button>
-        <button type="button" @click="$emit('download', row)"><el-icon><Download /></el-icon>{{ t('data.download') }}</button>
+        <button v-if="allowDownload" type="button" @click="$emit('download', row)"><el-icon><Download /></el-icon>{{ t('data.download') }}</button>
         <button type="button" @click="$emit('remove', row)"><el-icon><Delete /></el-icon>{{ t('data.remove') }}</button>
       </div>
     </li>

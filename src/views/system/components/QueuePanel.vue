@@ -19,11 +19,6 @@ const cards = computed(() => {
     { key: 'queued', label: t('system.queueQueued'), value: formatCount(data.queued) },
     { key: 'running', label: t('system.queueRunning'), value: formatCount(data.running) },
     { key: 'overdue', label: t('system.queueOverdue'), value: formatCount(data.overdue) },
-    {
-      key: 'maxConcurrency',
-      label: t('system.queueMaxConcurrency'),
-      value: isPresent(data.maxConcurrency) ? String(data.maxConcurrency) : '—',
-    },
   ]
 })
 

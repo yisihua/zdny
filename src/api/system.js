@@ -27,6 +27,28 @@ export function updateSystemSetting(key, value) {
   })
 }
 
+/** 各算法最大运行路数：GET /api/admin/system/algorithm-concurrency，无 Query、无 Body */
+export function fetchAlgorithmConcurrency() {
+  return request({
+    url: '/admin/system/algorithm-concurrency',
+    method: 'GET',
+    params: undefined,
+    data: undefined,
+  })
+}
+
+/**
+ * 修改单个算法路数。
+ * PUT /api/admin/system/algorithm-concurrency/{algorithmId}
+ * body: { maxConcurrency }，必须是正整数 JSON 数字。
+ * 成功返回更新后的单个对象。
+ */
+export function updateAlgorithmConcurrency(algorithmId, maxConcurrency) {
+  return request.put(`/admin/system/algorithm-concurrency/${encodeURIComponent(algorithmId)}`, {
+    maxConcurrency: Number(maxConcurrency),
+  })
+}
+
 /** 队列概况（管理员，文档 10.4）：GET /api/admin/system/queue，无 Query、无 Body */
 export function fetchSystemQueue() {
   return request({

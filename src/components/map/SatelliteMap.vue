@@ -69,6 +69,44 @@ const GEOSERVER_ORIGIN = String(
   import.meta.env.VITE_GEOSERVER_ORIGIN || 'http://10.202.210.30:32860/geoserver',
 ).replace(/\/$/, '')
 const GEOSERVER_PROXY = String(import.meta.env.VITE_GEOSERVER_BASE || '/geoserver').replace(/\/$/, '')
+const GEOSERVER_USER = String(import.meta.env.VITE_GEOSERVER_USER || '')
+const GEOSERVER_PASSWORD = String(import.meta.env.VITE_GEOSERVER_PASSWORD || '')
+
+function geoserverAuthHeaders(url) {
+  if (!GEOSERVER_USER) return {}
+  const raw = String(url || '')
+  const hit =
+    raw === GEOSERVER_PROXY ||
+    raw.startsWith(`${GEOSERVER_PROXY}/`) ||
+    raw.startsWith(`${GEOSERVER_PROXY}?`) ||
+    raw.startsWith(GEOSERVER_ORIGIN) ||
+    /\/geoserver(\/|\?|$)/i.test(raw)
+  if (!hit) return {}
+  return { Authorization: `Basic ${btoa(`${GEOSERVER_USER}:${GEOSERVER_PASSWORD}`)}` }
+}
+
+function geoserverImageLoad(image, src) {
+  const img = image.getImage()
+  const headers = geoserverAuthHeaders(src)
+  if (!headers.Authorization || !(img instanceof HTMLImageElement)) {
+    img.src = src
+    return
+  }
+  fetch(src, { headers })
+    .then((response) => {
+      if (!response.ok) throw new Error(String(response.status))
+      return response.blob()
+    })
+    .then((blob) => {
+      const objectUrl = URL.createObjectURL(blob)
+      img.onload = () => URL.revokeObjectURL(objectUrl)
+      img.onerror = () => URL.revokeObjectURL(objectUrl)
+      img.src = objectUrl
+    })
+    .catch(() => {
+      img.dispatchEvent(new Event('error'))
+    })
+}
 
 function isGeoJsonKind(kind) {
   return String(kind || '').toUpperCase().includes('GEOJSON')
@@ -577,6 +615,7 @@ function createGeoServerImageLayer(serviceUrl, layerName, options = {}) {
       ratio: 1,
       url: serviceUrl,
       crossOrigin: 'anonymous',
+      imageLoadFunction: geoserverImageLoad,
       params: {
         FORMAT: options.format || 'image/jpeg',
         VERSION: options.version || '1.1.1',
@@ -615,8 +654,10 @@ function findCapabilitiesLayer(layer, name) {
 }
 
 async function fetchWmsLayerExtent(serviceUrl, layerName, targetSrs, signal) {
-  const response = await fetch(`${serviceUrl}?service=WMS&version=1.1.1&request=GetCapabilities`, {
+  const capsUrl = `${serviceUrl}?service=WMS&version=1.1.1&request=GetCapabilities`
+  const response = await fetch(capsUrl, {
     signal,
+    headers: geoserverAuthHeaders(capsUrl),
   })
   if (!response.ok) throw new Error(`GetCapabilities 失败（${response.status}）`)
   const caps = new WMSCapabilities().read(await response.text())
@@ -693,7 +734,8 @@ function buildOverlay(entry) {
   } else if (entry.geojson) {
     const features = readGeoJsonFeatures(entry.geojson)
     const source = new VectorSource({ features })
-    const labelField = String(entry.labelField || 'plot_id').trim()
+    const requested = String(entry.labelField || 'plot_name').trim()
+    const labelField = requested === 'plot_id' || requested === 'plotId' ? 'plot_name' : requested
     olLayer = new VectorLayer({
       source,
       style: layerStyle(entry.ext, { labelField }),

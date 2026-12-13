@@ -3,16 +3,20 @@ import { computed } from 'vue'
 import { useRouter } from 'vue-router'
 import LangSwitch from '@/components/LangSwitch.vue'
 import { locale, t } from '@/i18n'
+import { canShowPage, firstVisiblePath } from '@/views/system/permissions.js'
 
 const router = useRouter()
 const username = computed(() => localStorage.getItem('username') || t('head.admin'))
 const initial = computed(() => username.value.trim().charAt(0) || 'A')
 
-const menus = [
-  { to: '/agent', key: 'nav.agent' },
-  { to: '/data', key: 'nav.data' },
-  { to: '/system', key: 'nav.system' },
-]
+const menus = computed(() =>
+  [
+    { to: '/agent', key: 'nav.agent', code: 'page:agent' },
+    { to: '/data', key: 'nav.data', code: 'page:data' },
+    { to: '/system', key: 'nav.system', code: 'page:system' },
+  ].filter((item) => canShowPage(item.code)),
+)
+const homePath = computed(() => firstVisiblePath())
 
 function logout() {
   localStorage.removeItem('token')
@@ -22,7 +26,7 @@ function logout() {
 
 <template>
   <header class="app-head" :class="{ 'is-en': locale === 'en' }">
-    <router-link class="brand" to="/agent">
+    <router-link class="brand" :to="homePath">
       <img class="logo" src="/head/logo.png" alt="" />
       <span class="divider" aria-hidden="true"></span>
       <span class="title">

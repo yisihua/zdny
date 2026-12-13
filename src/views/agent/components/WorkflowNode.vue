@@ -23,15 +23,21 @@ const progressPct = computed(() => {
   if (!Number.isFinite(n)) return 0
   return Math.max(0, Math.min(100, Math.round(n)))
 })
-const showProgress = computed(() => status.value === 'running' || status.value === 'succeeded' || status.value === 'failed' || progressPct.value > 0)
+const isQueued = computed(() => status.value === 'queued')
+const showProgress = computed(
+  () =>
+    !isQueued.value &&
+    (status.value === 'running' || status.value === 'succeeded' || status.value === 'failed' || progressPct.value > 0),
+)
 const caption = computed(() => {
   const node = props.node
   const pct = progressPct.value
-  const stage = String(node.stage || '')
+  const stage = String(node.stage || '').trim()
   if (stage === 'awaiting_boundary_confirmation') {
     return node.message || t('workflow.awaitingBoundary')
   }
-  if (status.value === 'running') return `${t('workflow.running')} · ${pct}%`
+  if (status.value === 'queued') return stage || node.message || t('workflow.queued')
+  if (status.value === 'running') return stage ? `${stage} · ${pct}%` : `${t('workflow.running')} · ${pct}%`
   if (status.value === 'succeeded') return `${t('workflow.succeeded')} · ${pct || 100}%`
   if (status.value === 'failed') return `${t('workflow.failed')}${pct ? ` · ${pct}%` : ''}`
   if (status.value === 'pending' && pct > 0) return `${t('workflow.pending')} · ${pct}%`
@@ -47,7 +53,8 @@ function selectOptions(input) {
 }
 
 function setValue(input, value) {
-  input.value = value
+  // 0 是合法张数，不能当成未选择
+  input.value = value === '' || value === undefined ? null : value
 }
 
 function numberValue(input) {
@@ -135,7 +142,10 @@ onBeforeUnmount(() => {
         <div class="head">
           <span>
             <strong>{{ node.name }}</strong>
-            <small>{{ caption }}</small>
+            <small>
+              <span v-if="isQueued" class="wait" aria-hidden="true"><i /><i /><i /></span>
+              <span>{{ caption }}</span>
+            </small>
           </span>
           <em v-if="showProgress" class="pct">{{ progressPct }}%</em>
           <button
@@ -151,7 +161,10 @@ onBeforeUnmount(() => {
           </button>
           <i class="dot" />
         </div>
-        <div v-if="showProgress" class="bar" :aria-valuenow="progressPct" aria-valuemin="0" aria-valuemax="100" role="progressbar">
+        <div v-if="isQueued" class="bar is-wait" role="progressbar" aria-busy="true" aria-valuemin="0" aria-valuemax="100">
+          <i />
+        </div>
+        <div v-else-if="showProgress" class="bar" :aria-valuenow="progressPct" aria-valuemin="0" aria-valuemax="100" role="progressbar">
           <i :style="{ width: `${progressPct}%` }" />
         </div>
       </div>
@@ -165,7 +178,7 @@ onBeforeUnmount(() => {
               v-if="input.widget === 'select'"
               :model-value="input.value ?? input.default ?? ''"
               :options="selectOptions(input)"
-              @update:model-value="setValue(input, $event || null)"
+              @update:model-value="setValue(input, $event)"
             />
             <div v-else-if="input.widget === 'number'" class="num">
               <input
@@ -277,16 +290,61 @@ strong {
 }
 
 small {
-  display: -webkit-box;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
   overflow: hidden;
   color: rgba(214, 245, 228, 0.68);
   font-size: 10px;
   line-height: 1.25;
+}
+
+small > span:last-child {
+  display: -webkit-box;
+  overflow: hidden;
+  min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+}
+
+.wait {
+  display: inline-flex;
+  gap: 3px;
+  flex: 0 0 auto;
+  height: 12px;
+  align-items: center;
+}
+
+.wait i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #f0c36a;
+  animation: wait-bounce 1s ease-in-out infinite;
+}
+
+.wait i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.wait i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes wait-bounce {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
 }
 
 .pct {
@@ -344,6 +402,41 @@ small {
 .card.running .dot {
   background: #5ec8e8;
   box-shadow: 0 0 0 4px rgba(94, 200, 232, 0.18);
+}
+
+.card.queued {
+  border-color: rgba(240, 195, 106, 0.72);
+}
+
+.card.queued .dot {
+  background: #f0c36a;
+  box-shadow: 0 0 0 4px rgba(240, 195, 106, 0.18);
+  animation: wait-pulse 1.4s ease-in-out infinite;
+}
+
+.bar.is-wait > i {
+  width: 36%;
+  background: linear-gradient(90deg, transparent, #f0c36a, transparent);
+  animation: wait-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes wait-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes wait-slide {
+  0% {
+    transform: translateX(-130%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
 }
 
 .card.pending {

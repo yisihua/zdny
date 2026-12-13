@@ -50,11 +50,6 @@ const thresholdChips = computed(() => {
     { key: 'disk', label: t('system.resourceDisk'), value: formatPercent(map['monitor.disk.percent']) },
     { key: 'gpu', label: t('system.resourceGpu'), value: formatPercent(map['monitor.gpu.percent']) },
     {
-      key: 'conc',
-      label: t('system.resourceMaxConcurrency'),
-      value: isPresent(map['task.max-concurrency']) ? String(map['task.max-concurrency']) : t('system.resourceUnknown'),
-    },
-    {
       key: 'timeout',
       label: t('system.resourceTimeout'),
       value: isPresent(map['task.timeout-seconds'])

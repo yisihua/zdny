@@ -1,6 +1,10 @@
 <script setup>
+import { computed } from 'vue'
 import { Delete, Download, FolderOpened, Upload } from '@element-plus/icons-vue'
 import { t } from '@/i18n'
+import { hasPermission } from '@/views/system/permissions.js'
+
+const allowDownload = computed(() => hasPermission('file:download'))
 
 defineProps({
   rows: { type: Array, required: true },
@@ -43,7 +47,7 @@ function meta(row) {
           <button type="button" @click="$emit('open', row)">
             <el-icon><FolderOpened /></el-icon>{{ t('data.openFiles') }}
           </button>
-          <button v-if="row.canDownload" type="button" @click="$emit('download', row)">
+          <button v-if="allowDownload && row.canDownload" type="button" @click="$emit('download', row)">
             <el-icon><Download /></el-icon>{{ t('data.download') }}
           </button>
           <button v-if="row.canDelete" type="button" @click="$emit('remove', row)">

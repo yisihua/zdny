@@ -124,6 +124,100 @@ function resolveRunUrl(startUrl) {
   return `${llmBase()}/${raw.replace(/^\//, '')}`
 }
 
+function unwrapTaskSnapshot(json) {
+  if (!json || typeof json !== 'object') return null
+  const looksLikeSnapshot =
+    json.object === 'agent_workflow' ||
+    json.taskId ||
+    json.pendingPublications ||
+    json.algorithm ||
+    json.publicationStatus
+  if (looksLikeSnapshot) return json
+  if (json.data && typeof json.data === 'object') return unwrapTaskSnapshot(json.data)
+  return json
+}
+
+/** GET /v1/workflow-tasks/{task_id}：刷新后的进度与待登记成果 */
+export async function fetchWorkflowTaskSnapshot(taskId, { signal } = {}) {
+  const id = String(taskId || '').trim()
+  if (!id) throw new Error('缺少 taskId')
+  const url = `${llmBase()}/workflow-tasks/${encodeURIComponent(id)}`
+  const token = localStorage.getItem('token')
+  const headers = { Accept: 'application/json' }
+  if (token) headers.Authorization = `Bearer ${token}`
+
+  const response = await fetch(url, { method: 'GET', headers, signal })
+  const text = await response.text()
+  let json = null
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {
+    json = null
+  }
+  if (!response.ok) {
+    const message =
+      json?.detail ||
+      json?.error?.message ||
+      json?.message ||
+      json?.msg ||
+      `读取任务进度失败（${response.status}）`
+    throw new Error(message)
+  }
+  return unwrapTaskSnapshot(json)
+}
+
+function normalizeNodeStatus(status) {
+  const value = String(status || '').trim().toLowerCase()
+  if (!value) return ''
+  if (value === 'success' || value === 'completed' || value === 'succeeded') return 'succeeded'
+  if (value === 'error' || value === 'cancelled' || value === 'canceled' || value === 'failed') return 'failed'
+  if (
+    value === 'queued' ||
+    value === 'running' ||
+    value === 'awaiting_publication' ||
+    value === 'preparing_publication' ||
+    value === 'finalizing_publication' ||
+    value === 'ready_to_continue'
+  ) {
+    return 'running'
+  }
+  return value
+}
+
+function indexAlgorithmNodes(node, map = new Map()) {
+  if (!node || typeof node !== 'object') return map
+  const id = String(node.id || '').trim()
+  if (id) map.set(id, node)
+  const children = Array.isArray(node.children) ? node.children : []
+  children.forEach((child) => indexAlgorithmNodes(child, map))
+  return map
+}
+
+/** 按节点 id 把快照进度写回本地算法树 */
+export function mergeAlgorithmProgress(localRoot, remoteRoot) {
+  if (!localRoot || !remoteRoot) return
+  const localMap = indexAlgorithmNodes(localRoot)
+
+  function walk(remote) {
+    if (!remote || typeof remote !== 'object') return
+    const id = String(remote.id || '').trim()
+    const local = id ? localMap.get(id) : null
+    if (local) {
+      const status = normalizeNodeStatus(remote.status)
+      if (status) local.status = status
+      if (remote.progress != null && Number.isFinite(Number(remote.progress))) {
+        local.progress = Math.max(0, Math.min(100, Math.round(Number(remote.progress))))
+      }
+      if (remote.stage != null) local.stage = remote.stage
+      if (remote.message != null) local.message = remote.message
+    }
+    const children = Array.isArray(remote.children) ? remote.children : []
+    children.forEach(walk)
+  }
+
+  walk(remoteRoot)
+}
+
 /** GET /v1/agent-runs/{event_id} 进度快照（含 pendingPublications） */
 export async function fetchAgentRunSnapshot(eventId, { signal } = {}) {
   const id = String(eventId || '').trim()

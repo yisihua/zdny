@@ -182,6 +182,7 @@ onMounted(loadRoles)
       </div>
     </header>
 
+    <div class="body">
     <div v-if="loading" class="state">{{ t('system.loading') }}</div>
     <div v-else-if="!roles.length" class="state">{{ t('system.roleEmpty') }}</div>
     <template v-else>
@@ -236,17 +237,27 @@ onMounted(loadRoles)
         </section>
       </div>
 
-      <p class="note">{{ t('system.permNote') }}</p>
     </template>
+    </div>
   </section>
 </template>
 
 <style scoped>
 .panel {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
+  min-height: 0;
   height: 100%;
-  padding: 18px 20px;
+  padding: 18px 20px 12px;
+  overflow: hidden;
+}
+
+.body {
+  flex: 1;
+  min-height: 0;
   overflow: auto;
+  padding-bottom: 8px;
 }
 
 header {
@@ -262,16 +273,11 @@ h1 {
   font-size: 20px;
 }
 
-.hint,
-.note {
+.hint {
   margin: 0;
   color: rgba(214, 245, 228, 0.62);
   font-size: 13px;
   line-height: 1.5;
-}
-
-.note {
-  margin-top: 16px;
 }
 
 .toolbar {

@@ -9,6 +9,7 @@ import { markAlgorithmTreeDone } from '@/api/llmChat'
 import {
   collectAlgorithmOuts,
   normalizePendingPublications,
+  pendingPublicationRecords,
   toProxiedArtifactUrl,
   uploadAlgorithmOutsToDataset,
   uploadBoundaryPreview,
@@ -70,7 +71,7 @@ function dropNumberedPreview() {
 }
 
 async function openBoundaryFileOnMap(file, boundaryPreview, layerId) {
-  // 田间编号需要标 plot_id，优先矢量 GeoJSON，不走栅格地图服务
+  // 田间编号需要标 plot_name，优先矢量 GeoJSON，不走栅格地图服务
   const candidates = [
     file?.previewUrl,
     file?.fileUrl,
@@ -100,7 +101,7 @@ async function openBoundaryFileOnMap(file, boundaryPreview, layerId) {
     geojson: data,
     mapUrl: '',
     wmsUrl: '',
-    labelField: 'plot_id',
+    labelField: 'plot_name',
   })
   return id
 }
@@ -183,7 +184,11 @@ const phase = computed(() => {
   if (!root) return 'idle'
   if (root.status === 'failed') return 'done'
   if (treeHasUnfinished(root)) {
-    if (treeNodes.value.some((item) => item.status === 'running' || item.status === 'succeeded')) {
+    if (
+      treeNodes.value.some(
+        (item) => item.status === 'running' || item.status === 'queued' || item.status === 'succeeded',
+      )
+    ) {
       return 'running'
     }
     return 'idle'
@@ -195,6 +200,12 @@ const summaryStatus = computed(() => {
   if (phase.value === 'idle') return 'idle'
   if (treeNodes.value.some((item) => item.status === 'failed') || props.group.algorithm?.status === 'failed') {
     return 'failed'
+  }
+  if (
+    treeNodes.value.some((item) => item.status === 'queued') &&
+    !treeNodes.value.some((item) => item.status === 'running')
+  ) {
+    return 'queued'
   }
   if (awaitingBoundaryInput.value || starting.value) return 'running'
   if (treeNodes.value.some((item) => item.status === 'running')) return 'running'
@@ -214,7 +225,12 @@ const summaryProgress = computed(() => {
   }, 0)
   return Math.round(total / nodes.length)
 })
+const queuedStage = computed(() => {
+  const node = treeNodes.value.find((item) => item.status === 'queued')
+  return String(node?.stage || node?.message || '').trim()
+})
 const summaryText = computed(() => {
+  if (summaryStatus.value === 'queued') return queuedStage.value || t('workflow.queued')
   if (phase.value === 'idle') return t('workflow.notStarted')
   if (awaitingBoundaryInput.value) {
     return `${t('workflow.awaitingBoundary')} · ${summaryProgress.value}%`
@@ -326,18 +342,27 @@ function onUploadProgress(event) {
 }
 
 async function resolvePendingPublications(pendingList = [], runEventId = '') {
-  let publications = normalizePendingPublications(pendingList)
-  if (publications.length) return publications
-  if (!runEventId) return []
+  let publications = pendingPublicationRecords({ pendingPublications: pendingList })
+  if (!publications.length) publications = pendingPublicationRecords(pendingList)
+  const hasOutputs = publications.some((pub) => Array.isArray(pub?.outputs) && pub.outputs.length)
+  if (hasOutputs || !runEventId) return publications
 
   try {
     const snapshot = await fetchAgentRunSnapshot(runEventId, { signal: abortCtrl?.signal })
-    publications = normalizePendingPublications(
-      snapshot?.pendingPublications ??
-        snapshot?.pendingPublication ??
-        snapshot?.progress?.pendingPublications ??
-        snapshot?.progress?.pendingPublication,
-    )
+    const fromSnapshot = pendingPublicationRecords(snapshot)
+    if (fromSnapshot.length) {
+      console.log(
+        '[workflow] pendingPublications.outputs',
+        fromSnapshot.flatMap((pub) =>
+          (pub.outputs || []).map((output) => ({
+            filename: output.filename || output.name,
+            title: output.presentation?.title || '',
+            absolutePath: output.absolutePath || '',
+          })),
+        ),
+      )
+      return fromSnapshot
+    }
   } catch {
     // 快照失败时沿用已有 pendingList
   }
@@ -353,8 +378,8 @@ async function publishOutputs(root, pendingList = [], runEventId = '', taskId = 
   const publications = await resolvePendingPublications(pendingList, runEventId)
   const treeOuts = collectAlgorithmOuts(root)
   const resolvedTaskId =
-    String(taskId || '') ||
-    String(publications.find((item) => item?.taskId)?.taskId || '')
+    String(publications.find((item) => item?.taskId)?.taskId || '') ||
+    String(taskId || '')
   // plotPhotoSet → output-folders 得 folderId；同任务 geojson → outputs+relatedFileId+dates
   uploadCount.value =
     publications.reduce((sum, pub) => sum + (Array.isArray(pub?.outputs) ? pub.outputs.length : 0), 0) ||
@@ -420,9 +445,10 @@ function collectSelectedInputs(root, workflow) {
     children.forEach(walk)
   }
 
-  walk(root)
+  // 先取卡上的原始节点，再用当前算法树覆盖。面板改的是算法树，不能被未编辑的 workflow.nodes 盖回旧值。
   const nodes = Array.isArray(workflow?.nodes) ? workflow.nodes : []
   nodes.forEach((node) => takeInputs(node?.inputs))
+  walk(root)
   return selected
 }
 
@@ -472,6 +498,7 @@ async function start() {
       selectedInputs,
     })
     const taskId = String(queued?.id || '')
+    props.group.taskId = taskId
 
     emit('run-start', props.group)
 
@@ -498,8 +525,25 @@ async function start() {
           if (event.eventId) eventId.value = event.eventId
           if (event.status) runStatus = event.status
           if (event.algorithm) syncNode(root, event.algorithm)
-          const nextPending = normalizePendingPublications(event.pendingPublications)
-          if (nextPending.length) pendingPublications = nextPending
+          const nextPending = pendingPublicationRecords(event.raw || event)
+          if (nextPending.length) {
+            pendingPublications = nextPending
+            console.log(
+              '[workflow] pendingPublications.outputs',
+              nextPending.flatMap((pub) =>
+                (pub.outputs || []).map((output) => ({
+                  filename: output.filename || output.name,
+                  title: output.presentation?.title || '',
+                  absolutePath: output.absolutePath || '',
+                  dataType: output.dataType || '',
+                  module: output.module || '',
+                })),
+              ),
+            )
+          } else {
+            const nextShell = normalizePendingPublications(event.pendingPublications)
+            if (nextShell.length && !pendingPublications.length) pendingPublications = nextShell
+          }
           // 田间编号 / 对齐边界：登记预览并上图；对齐时先移除上一次编号预览
           const inputKind = String(event?.inputRequest?.kind || event?.raw?.inputRequest?.kind || '')
           if (inputKind === 'boundary_numbering_rule' || inputKind === 'aligned_boundary') {
@@ -584,12 +628,23 @@ onBeforeUnmount(stop)
             <div class="head">
               <span>
                 <strong>{{ t('workflow.summary') }}</strong>
-                <small>{{ summaryText }}</small>
+                <small>
+                  <span v-if="summaryStatus === 'queued'" class="wait" aria-hidden="true"><i /><i /><i /></span>
+                  <span>{{ summaryText }}</span>
+                </small>
               </span>
-              <em v-if="phase !== 'idle'" class="pct">{{ summaryProgress }}%</em>
+              <em v-if="phase !== 'idle' && summaryStatus !== 'queued'" class="pct">{{ summaryProgress }}%</em>
               <i class="dot" />
             </div>
-            <div v-if="phase !== 'idle'" class="bar" role="progressbar" :aria-valuenow="summaryProgress">
+            <div
+              v-if="summaryStatus === 'queued'"
+              class="bar is-wait"
+              role="progressbar"
+              aria-busy="true"
+            >
+              <i />
+            </div>
+            <div v-else-if="phase !== 'idle'" class="bar" role="progressbar" :aria-valuenow="summaryProgress">
               <i :style="{ width: `${summaryProgress}%` }" />
             </div>
           </div>
@@ -869,16 +924,48 @@ small {
 }
 
 .card small {
-  display: -webkit-box;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
   overflow: hidden;
   color: rgba(214, 245, 228, 0.68);
   font-size: 10px;
   line-height: 1.25;
+}
+
+.card small > span:last-child {
+  display: -webkit-box;
+  overflow: hidden;
+  min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+}
+
+.wait {
+  display: inline-flex;
+  gap: 3px;
+  flex: 0 0 auto;
+  height: 12px;
+  align-items: center;
+}
+
+.wait i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #f0c36a;
+  animation: wait-bounce 1s ease-in-out infinite;
+}
+
+.wait i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.wait i:nth-child(3) {
+  animation-delay: 0.3s;
 }
 
 .card .pct {
@@ -919,6 +1006,53 @@ small {
 
 .card.running .dot {
   background: #5ec8e8;
+}
+
+.card.queued {
+  border-color: rgba(240, 195, 106, 0.72);
+}
+
+.card.queued .dot {
+  background: #f0c36a;
+  animation: wait-pulse 1.4s ease-in-out infinite;
+}
+
+.card .bar.is-wait > i {
+  width: 36%;
+  background: linear-gradient(90deg, transparent, #f0c36a, transparent);
+  animation: wait-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes wait-bounce {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+@keyframes wait-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes wait-slide {
+  0% {
+    transform: translateX(-130%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
 }
 
 .card.succeeded {
