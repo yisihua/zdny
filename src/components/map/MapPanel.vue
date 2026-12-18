@@ -199,11 +199,13 @@ button {
   bottom: 12px;
   left: 12px;
   z-index: 4;
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
   width: min(280px, calc(100% - 24px));
   max-height: min(42%, 280px);
   padding: 10px;
+  overflow: hidden;
   border: 1px solid rgba(140, 220, 175, 0.35);
   border-radius: 12px;
   background: rgba(4, 24, 18, 0.88);
@@ -213,6 +215,7 @@ button {
 
 .layer-head {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -232,10 +235,29 @@ button {
 .layer-list {
   display: grid;
   gap: 6px;
+  flex: 1 1 auto;
+  min-height: 0;
   margin: 0;
-  padding: 0;
-  overflow: auto;
+  padding: 0 4px 0 0;
+  overflow-x: hidden;
+  overflow-y: auto;
   list-style: none;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(140, 240, 174, 0.72) rgba(8, 36, 28, 0.9);
+}
+
+.layer-list::-webkit-scrollbar {
+  width: 8px;
+}
+
+.layer-list::-webkit-scrollbar-track {
+  border-radius: 999px;
+  background: rgba(8, 36, 28, 0.9);
+}
+
+.layer-list::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(140, 240, 174, 0.72);
 }
 
 .layer-list li {

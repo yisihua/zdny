@@ -10,6 +10,7 @@ defineEmits(['change'])
 const items = [
   { id: 'personal', key: 'data.mine' },
   { id: 'public', key: 'data.shared' },
+  { id: 'process', key: 'data.process' },
 ]
 </script>
 

@@ -31,6 +31,7 @@ export function fetchDatasets(params = {}) {
       location: params.location,
       collectionDate: params.collectionDate,
       sensor: params.sensor,
+      fileStage: params.fileStage,
       page: params.page || 1,
       pageSize: params.pageSize || 10,
     }),

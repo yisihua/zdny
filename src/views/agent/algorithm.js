@@ -119,6 +119,13 @@ export function inputText(input) {
   if (input.widget === 'select') {
     return input.options?.find((item) => item.value === value)?.label ?? String(value)
   }
+  if (input.widget === 'selects') {
+    const values = Array.isArray(value) ? value : [value]
+    return values
+      .map((item) => input.options?.find((option) => option.value === item)?.label ?? String(item))
+      .filter(Boolean)
+      .join('、')
+  }
   if (input.data_type === 'dataset') return value.name || value.id || ''
   if (input.data_type === 'file') return value.filename || value.id || ''
   if (typeof value === 'boolean') return value ? '是' : '否'

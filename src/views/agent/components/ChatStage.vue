@@ -13,7 +13,7 @@ const props = defineProps({
   sessionId: { type: String, default: '' },
 })
 
-defineEmits(['create', 'expand', 'plot-update', 'plot-run', 'workflow-run-start', 'workflow-run-done', 'workflow-outputs'])
+defineEmits(['create', 'expand', 'plot-update', 'plot-run', 'workflow-run-start', 'workflow-run-done', 'workflow-run-cancel', 'workflow-progress', 'workflow-outputs'])
 
 const stage = ref(null)
 
@@ -41,7 +41,7 @@ watch(
     <div v-else-if="messages.length" class="thread">
       <article
         v-for="item in messages"
-        v-show="item.type !== 'workflow_done'"
+        v-show="item.type !== 'workflow_done' && item.type !== 'workflow_cancelled'"
         :key="item.id"
         :class="[item.role, item.type]"
       >
@@ -59,6 +59,8 @@ watch(
           :session-id="sessionId"
           @run-start="$emit('workflow-run-start', item.id, $event)"
           @run-done="$emit('workflow-run-done', item.id, $event)"
+          @run-cancel="$emit('workflow-run-cancel', item.id, $event)"
+          @progress-sync="$emit('workflow-progress', item.id, $event)"
           @outputs="$emit('workflow-outputs', item.id, $event)"
         />
         <WorkflowOutputs
@@ -71,7 +73,7 @@ watch(
           <i /><i /><i />
         </div>
         <div
-          v-else-if="item.type !== 'workflow_done'"
+          v-else-if="item.type !== 'workflow_done' && item.type !== 'workflow_cancelled'"
           class="md"
           :class="{ streaming: item.streaming, failed: item.failed }"
           v-html="messageHtml(item)"

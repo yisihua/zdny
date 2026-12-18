@@ -38,8 +38,8 @@ const caption = computed(() => {
   }
   if (status.value === 'queued') return stage || node.message || t('workflow.queued')
   if (status.value === 'running') return stage ? `${stage} · ${pct}%` : `${t('workflow.running')} · ${pct}%`
-  if (status.value === 'succeeded') return `${t('workflow.succeeded')} · ${pct || 100}%`
-  if (status.value === 'failed') return `${t('workflow.failed')}${pct ? ` · ${pct}%` : ''}`
+  if (status.value === 'succeeded') return `${t('workflow.succeeded')} · ${pct}%`
+  if (status.value === 'failed') return node.message || `${t('workflow.failed')}${pct ? ` · ${pct}%` : ''}`
   if (status.value === 'pending' && pct > 0) return `${t('workflow.pending')} · ${pct}%`
   if (node.description) return node.description
   return t('workflow.idle')
@@ -52,7 +52,18 @@ function selectOptions(input) {
   return input.options || []
 }
 
+function selectsValue(input) {
+  const raw = input.value !== undefined && input.value !== null ? input.value : input.default
+  if (Array.isArray(raw)) return raw
+  if (raw == null || raw === '') return []
+  return [raw]
+}
+
 function setValue(input, value) {
+  if (input.widget === 'selects') {
+    input.value = Array.isArray(value) ? value : []
+    return
+  }
   // 0 是合法张数，不能当成未选择
   input.value = value === '' || value === undefined ? null : value
 }
@@ -178,6 +189,14 @@ onBeforeUnmount(() => {
               v-if="input.widget === 'select'"
               :model-value="input.value ?? input.default ?? ''"
               :options="selectOptions(input)"
+              @update:model-value="setValue(input, $event)"
+            />
+            <SelectMenu
+              v-else-if="input.widget === 'selects'"
+              multiple
+              :model-value="selectsValue(input)"
+              :options="input.options || []"
+              :placeholder="t('workflow.choose')"
               @update:model-value="setValue(input, $event)"
             />
             <div v-else-if="input.widget === 'number'" class="num">

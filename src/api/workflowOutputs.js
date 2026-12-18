@@ -428,9 +428,8 @@ function matchProjectFile(projectFiles, out) {
   )
 }
 
-/** 把 imports 回调 ProjectFile 合并进输出项 */
+/** 把 outputs 接口返回的 ProjectFile 合并进输出项 */
 export function applyImportResult(out, matched) {
-  if (!out?.url) return out
   if (!matched) {
     return {
       ...out,
@@ -592,7 +591,7 @@ function buildFolderBatch({ pub, output, index, algorithm, taskId }) {
 }
 
 function pushFileBatch({ batches, groups, pub, output, index, algorithm, taskId, linkFolder }) {
-  const path = String(output?.absolutePath || output?.url || '').trim()
+  const path = String(output?.absolutePath || output?.storageKey || output?.url || output?.filePath || '').trim()
   if (!path) return
   const resolvedTaskId = String(pub?.taskId || taskId || '')
   if (!resolvedTaskId) return
@@ -872,6 +871,38 @@ export async function uploadBoundaryPreview({
   }
 }
 
+function appendRegisteredFiles(target, projectFiles, used = new Set()) {
+  ;(Array.isArray(projectFiles) ? projectFiles : []).forEach((file) => {
+    if (!file || typeof file !== 'object' || used.has(file)) return
+    const id = file.id != null ? String(file.id) : ''
+    if (id && target.some((item) => String(item?.id || '') === id)) {
+      used.add(file)
+      return
+    }
+    used.add(file)
+    target.push(
+      applyImportResult(
+        {
+          id,
+          name: file.originalName || '任务产物',
+          originalName: file.originalName || '',
+          filename: file.originalName || '',
+          ext: file.ext || '',
+          url: file.fileUrl || file.previewUrl || '',
+          sourceUrl: file.fileUrl || file.previewUrl || '',
+          fileUrl: file.fileUrl || '',
+          previewUrl: file.previewUrl || '',
+          mapUrl: file.mapUrl || '',
+          wmsUrl: file.wmsUrl || '',
+          publishStatus: file.publishStatus || '',
+        },
+        file,
+      ),
+    )
+  })
+  return target
+}
+
 /**
  * 列出各算法输出 / pendingPublications.outputs：
  * 1) fileType=plotPhotoSet → POST /api/tasks/{id}/output-folders，拿到 folderId
@@ -1009,6 +1040,7 @@ export async function uploadAlgorithmOutsToDataset(
         folderDates: linked?.dates ?? null,
         dataType,
         module,
+        fileStage: 'RESULT',
         filePaths: batch.filePaths,
       })
 
@@ -1028,6 +1060,7 @@ export async function uploadAlgorithmOutsToDataset(
         filePaths: batch.filePaths,
         relatedFileId: batch.linkFolder ? linked?.folderId || undefined : undefined,
         attribute: batch.linkFolder && attribute ? attribute : undefined,
+        fileStage: 'RESULT',
         onProgress: (event) => reportProgress(i, event),
         signal,
       })
@@ -1041,13 +1074,15 @@ export async function uploadAlgorithmOutsToDataset(
     // 旧 imports 的 409 覆盖逻辑暂不用于任务产物接口
     // if (error?.code === 409) { ... importDatasetByFilePaths ... }
     console.warn('[workflow-outputs] task outputs failed', error)
-    return listed.map((out) => {
+    const fallback = listed.map((out) => {
       if (!outImportPath(out)) return out
       if (isPlotPhotoSet(out) && folderByPath.has(outImportPath(out))) {
         return applyFolderImportResult(out, folderByPath.get(outImportPath(out)))
       }
       return { ...out, uploadOk: false, error: error?.message || '登记任务产物失败' }
     })
+    appendRegisteredFiles(fallback, projectFiles)
+    return fallback
   }
 
   const used = new Set()
@@ -1110,6 +1145,8 @@ export async function uploadAlgorithmOutsToDataset(
     )
     return merged
   })
+
+  appendRegisteredFiles(files, projectFiles, used)
 
   files.imports = projectFiles
   files.folders = [...folderByPath.values()]

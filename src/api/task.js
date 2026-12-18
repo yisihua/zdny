@@ -180,6 +180,15 @@ export function cancelTask(id) {
 
 export { TASK_STATUSES }
 
+function unwrapRegisteredOutputs(data) {
+  if (Array.isArray(data)) return data
+  if (!data || typeof data !== 'object') return data
+  if (Array.isArray(data.files)) return data.files
+  if (Array.isArray(data.records)) return data.records
+  if (Array.isArray(data.list)) return data.list
+  return data
+}
+
 function normalizeFilePathList(filePaths) {
   if (filePaths == null || filePaths === '') return []
   const list = typeof filePaths === 'string' ? [filePaths] : Array.from(filePaths)
@@ -239,12 +248,12 @@ export function registerTaskOutputFolders(
 /**
  * 文档 17.3：POST /api/tasks/{id}/outputs
  * multipart：name / dataType / module / filePaths|files
- * 可选 relatedFileId / attribute（关联已导入的 FOLDER）
+ * 可选 relatedFileId / attribute（关联已导入的 FOLDER）、fileStage
  * 成功 data：ProjectFile[]
  */
 export function registerTaskOutputs(
   taskId,
-  { name, dataType, module, files, filePaths, relatedFileId, attribute, onProgress, signal } = {},
+  { name, dataType, module, files, filePaths, relatedFileId, attribute, fileStage, onProgress, signal } = {},
 ) {
   const id = asId(taskId)
   if (!id) return Promise.reject(new Error('缺少 taskId，无法登记任务产物'))
@@ -257,6 +266,7 @@ export function registerTaskOutputs(
   // folderId 可能是雪花字符串；勿用 Number，避免精度丢失后 asId 异常
   const folderId = relatedFileId == null || relatedFileId === '' ? '' : String(relatedFileId).trim()
   const attr = attribute == null ? '' : String(attribute)
+  const stage = String(fileStage || '').trim()
 
   if (!datasetName) return Promise.reject(new Error('缺少产物数据集 name'))
   if (!type) return Promise.reject(new Error('缺少 dataType'))
@@ -271,6 +281,7 @@ export function registerTaskOutputs(
   form.append('module', mod)
   if (folderId) form.append('relatedFileId', folderId)
   if (attr) form.append('attribute', attr.slice(0, 65536))
+  if (stage) form.append('fileStage', stage)
   fileList.forEach((file) => {
     const relative = file.webkitRelativePath || file.name
     form.append('files', file, relative)
@@ -293,6 +304,7 @@ export function registerTaskOutputs(
     hasRelatedFileId: Boolean(folderId),
     attribute: attr ? attr.slice(0, 120) : null,
     hasAttribute: Boolean(attr),
+    fileStage: stage || null,
     formKeys: [...form.keys()],
     filePathCount: pathList.length,
     fileCount: fileList.length,
@@ -368,7 +380,7 @@ export function registerTaskOutputs(
       }
 
       onProgress?.({ loaded: 0, total: 0, percent: 100, phase: 'done' })
-      resolve(payload?.data)
+      resolve(unwrapRegisteredOutputs(payload?.data))
     }
 
     onProgress?.({ loaded: 0, total: 0, percent: 0, phase: 'upload' })

@@ -89,6 +89,7 @@ const rows = computed(() => {
 const pageHint = computed(() => {
   if (view.value === 'files') return t('data.filesHintPage')
   if (view.value === 'upload') return t('data.uploadHintPage')
+  if (scope.value === 'process') return t('data.processHint')
   return scope.value === 'personal' ? t('data.personalHint') : t('data.publicHint')
 })
 
@@ -111,6 +112,7 @@ async function loadDatasets() {
       location: filters.location || undefined,
       collectionDate: filters.collectionDate || undefined,
       sensor: filters.sensor || undefined,
+      fileStage: scope.value === 'process' ? 'RESULT' : undefined,
       page: page.value,
       pageSize,
     })
@@ -186,7 +188,10 @@ async function remove(row) {
 }
 
 watch(scope, () => {
-  page.value = 1
+  view.value = 'list'
+  activeDataset.value = null
+  if (page.value !== 1) page.value = 1
+  else loadDatasets()
 })
 
 watch(page, () => {
@@ -210,7 +215,7 @@ onMounted(async () => {
       <template v-if="view === 'list'">
         <div class="toolbar">
           <ScopeBar :active="scope" @change="scope = $event" />
-          <button type="button" class="upload" @click="createOpen = true">{{ t('data.create') }}</button>
+          <button v-if="scope !== 'process'" type="button" class="upload" @click="createOpen = true">{{ t('data.create') }}</button>
         </div>
 
         <FilterBar

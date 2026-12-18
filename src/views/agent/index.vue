@@ -1,5 +1,5 @@
 <script setup>
-import { computed, h, onMounted, ref } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox, ElOption, ElSelect } from 'element-plus'
 import WorkbenchSide from './components/WorkbenchSide.vue'
 import ChatStage from './components/ChatStage.vue'
@@ -11,6 +11,7 @@ import {
   createSessionGroup as createSessionGroupApi,
   createSessionMessage,
   deleteSession as deleteSessionApi,
+  updateSessionMessage,
   deleteSessionGroup as deleteSessionGroupApi,
   fetchSessionGroups,
   fetchSessionMessages,
@@ -22,18 +23,24 @@ import {
   applyWorkflowCompletionToMessages,
   fetchWorkflowTask,
   llmSessionId,
+  applyNodeProgress,
+  collectNodeProgress,
   markAlgorithmTreeDone,
+  markGroupCancelled,
   parseAlgorithmGroupMessage,
+  parseWorkflowCancelledMessage,
   parseWorkflowDoneMessage,
   parseWorkflowOutputsMessage,
   parseWorkflowRunMessage,
   serializeAlgorithmGroupMessage,
+  serializeWorkflowCancelledMessage,
   serializeWorkflowDoneMessage,
   serializeWorkflowOutputsMessage,
   serializeWorkflowRunMessage,
   streamSessionChat,
 } from '@/api/llmChat'
 import { fetchAgentRunSnapshot, fetchWorkflowTaskSnapshot, mergeAlgorithmProgress } from '@/api/agentRun'
+import { fetchTaskDetail } from '@/api/task'
 import { pendingPublicationRecords, uploadAlgorithmOutsToDataset } from '@/api/workflowOutputs'
 import { createPlotForm, plotChoice, plotResult } from './plot.js'
 import {
@@ -116,13 +123,18 @@ function outputsSignature(files) {
 }
 
 function dedupeOutputMessages(list) {
-  const seen = new Set()
-  return (Array.isArray(list) ? list : []).filter((item) => {
+  const source = Array.isArray(list) ? list : []
+  const lastIndex = new Map()
+  source.forEach((item, index) => {
+    if (item?.type !== 'outputs') return
+    const signature = outputsSignature(item.files)
+    if (signature) lastIndex.set(signature, index)
+  })
+  return source.filter((item, index) => {
     if (item?.type !== 'outputs') return true
     const signature = outputsSignature(item.files)
-    if (!signature || seen.has(signature)) return false
-    seen.add(signature)
-    return true
+    if (!signature) return true
+    return lastIndex.get(signature) === index
   })
 }
 
@@ -169,6 +181,17 @@ function toUiMessage(item) {
         ...base,
         type: 'workflow_done',
         groupId: doneInfo.groupId || '',
+        content: '',
+      }
+    }
+    const cancelInfo = parseWorkflowCancelledMessage(item.content)
+    if (cancelInfo) {
+      return {
+        ...base,
+        type: 'workflow_cancelled',
+        groupId: cancelInfo.groupId || '',
+        taskId: String(cancelInfo.taskId || ''),
+        nodes: Array.isArray(cancelInfo.nodes) ? cancelInfo.nodes : [],
         content: '',
       }
     }
@@ -418,6 +441,34 @@ async function restoreOpenedWorkflows(sessionId, list) {
   for (const card of cards) {
     if (activeId.value !== sessionId) return
     const hintedTaskId = await resolveWorkflowTaskId(card.group)
+    let platformCancelled = Boolean(card.group.cancelled)
+    if (!platformCancelled && hintedTaskId) {
+      try {
+        const task = await fetchTaskDetail(hintedTaskId)
+        if (String(task?.status || '').toUpperCase() === 'CANCELLED') {
+          card.group.taskId = String(task.id || hintedTaskId)
+          platformCancelled = true
+        }
+      } catch {
+        // 详情读不到时仍按工作流快照恢复
+      }
+    }
+    if (platformCancelled) {
+      try {
+        const snapshot = await loadWorkflowSnapshot(card.group, hintedTaskId)
+        if (activeId.value !== sessionId) return
+        const remote = snapshot?.algorithm || snapshot?.progress?.algorithm
+        if (remote && card.group.algorithm) {
+          const saved = collectNodeProgress(card.group.algorithm)
+          mergeAlgorithmProgress(card.group.algorithm, remote)
+          applyNodeProgress(card.group.algorithm, saved, { keepHigher: true })
+        }
+      } catch (error) {
+        console.warn('[workflow-task] cancelled snapshot failed', hintedTaskId, error)
+      }
+      markGroupCancelled(card.group)
+      continue
+    }
     try {
       const snapshot = await loadWorkflowSnapshot(card.group, hintedTaskId)
       if (activeId.value !== sessionId || !snapshot) continue
@@ -426,13 +477,18 @@ async function restoreOpenedWorkflows(sessionId, list) {
       ).trim()
       if (taskId) card.group.taskId = taskId
       const remote = snapshot.algorithm || snapshot.progress?.algorithm
+      const savedProgress = collectNodeProgress(card.group.algorithm)
       if (remote) mergeAlgorithmProgress(card.group.algorithm, remote)
       else if (String(snapshot.status || '').toLowerCase() === 'succeeded') {
         markAlgorithmTreeDone(card.group.algorithm)
       } else if (snapshot.status) {
         card.group.algorithm.status = String(snapshot.status).toLowerCase() === 'failed' ? 'failed' : 'running'
-        if (snapshot.progress != null) card.group.algorithm.progress = Number(snapshot.progress) || 0
+        const next = Number(snapshot.progress)
+        if (Number.isFinite(next)) {
+          card.group.algorithm.progress = Math.max(Number(card.group.algorithm.progress) || 0, next)
+        }
       }
+      applyNodeProgress(card.group.algorithm, savedProgress, { keepHigher: true })
 
       const publications = pendingPublicationsToRegister(snapshot, known, taskId)
       const outputs = publications.flatMap((pub) => pub.outputs || [])
@@ -911,6 +967,48 @@ function updatePlot(id, patch) {
   localExtras.value = { ...localExtras.value, [found.sessionId]: list }
 }
 
+let persistTimer = null
+let pendingPersist = null
+let persistChain = Promise.resolve()
+
+function enqueueWorkflowPersist(workflowId, group) {
+  const sessionId = activeId.value
+  const messageId = String(workflowId || '')
+  if (!sessionId || !messageId || messageId.startsWith('local-')) return
+  const content = serializeAlgorithmGroupMessage(group)
+  if (!content) return
+  persistChain = persistChain
+    .catch(() => {})
+    .then(() => updateSessionMessage(sessionId, { messageId, content }))
+    .catch((error) => console.warn('[workflow] save progress failed', error))
+}
+
+function scheduleWorkflowPersist(workflowId, group) {
+  pendingPersist = { workflowId, group }
+  clearTimeout(persistTimer)
+  persistTimer = setTimeout(() => {
+    const pending = pendingPersist
+    pendingPersist = null
+    if (pending) enqueueWorkflowPersist(pending.workflowId, pending.group)
+  }, 400)
+}
+
+function flushWorkflowPersist(workflowId, group) {
+  clearTimeout(persistTimer)
+  pendingPersist = null
+  enqueueWorkflowPersist(workflowId, group)
+}
+
+function onWorkflowProgress(workflowId, group) {
+  scheduleWorkflowPersist(workflowId, group)
+}
+
+function flushPendingWorkflowPersist() {
+  const pending = pendingPersist
+  if (!pending) return
+  flushWorkflowPersist(pending.workflowId, pending.group)
+}
+
 async function onWorkflowRunStart(_workflowId, group) {
   const sessionId = activeId.value
   if (!sessionId) return
@@ -925,6 +1023,25 @@ async function onWorkflowRunStart(_workflowId, group) {
     messages.value = [...messages.value, toUiMessage(saved)]
   } catch (error) {
     if (error?.message) ElMessage.error(error.message)
+  }
+}
+
+async function onWorkflowRunCancel(workflowId, group) {
+  const sessionId = activeId.value
+  if (!sessionId) return
+  markGroupCancelled(group)
+  flushWorkflowPersist(workflowId, group)
+  const payload = serializeWorkflowCancelledMessage(group)
+  if (!payload) return
+  try {
+    const saved = await createSessionMessage(sessionId, {
+      content: payload,
+      messageType: MESSAGE_TYPE_SYSTEM,
+      jobId: null,
+    })
+    messages.value = [...messages.value, toUiMessage(saved)]
+  } catch (error) {
+    console.warn('[workflow-cancel] save failed', error)
   }
 }
 
@@ -949,13 +1066,6 @@ async function onWorkflowRunDone(workflowId, group) {
 async function onWorkflowOutputs(_workflowId, files) {
   const sessionId = activeId.value
   if (!sessionId || !Array.isArray(files) || !files.length) return
-  const signature = outputsSignature(files)
-  const shown = [...messages.value, ...(localExtras.value[sessionId] || [])]
-  if (signature && shown.some((item) => item?.type === 'outputs' && outputsSignature(item.files) === signature)) {
-    return
-  }
-  // 中间产物不代表工作流结束；完成只由 run-done / workflow_done 标记
-  // 整包保存：files 展示项 + imports 接口原始回调
   const question = String(files.question || '').trim()
   const content = serializeWorkflowOutputsMessage({
     files,
@@ -963,33 +1073,27 @@ async function onWorkflowOutputs(_workflowId, files) {
     imports: Array.isArray(files.imports) ? files.imports : undefined,
   })
   const savedFiles = parseWorkflowOutputsMessage(content) || files
-  const localId = `local-outputs-${Date.now()}`
-  pushLocalExtra(sessionId, {
-    id: localId,
+  const visible = {
     role: 'assistant',
     type: 'outputs',
     files: savedFiles,
     question: String(savedFiles.question || question),
-  })
+  }
+  const localId = `local-outputs-${Date.now()}`
+  pushLocalExtra(sessionId, { ...visible, id: localId })
   try {
     const saved = await createSessionMessage(sessionId, {
       content,
       messageType: MESSAGE_TYPE_SYSTEM,
       jobId: null,
     })
-    console.debug('[workflow-outputs] saved message', {
-      messageId: saved?.id,
-      files: savedFiles.map((item) => ({
-        name: item.name,
-        id: item.id,
-        mapUrl: item.mapUrl,
-        wmsUrl: item.wmsUrl,
-        fileUrl: item.fileUrl,
-        uploadOk: item.uploadOk,
-      })),
-    })
+    const parsed = toUiMessage(saved)
     removeLocalExtra(sessionId, localId)
-    messages.value = [...messages.value, toUiMessage(saved)]
+    const shown =
+      parsed?.type === 'outputs' && Array.isArray(parsed.files) && parsed.files.length
+        ? parsed
+        : { ...visible, id: String(saved?.id || localId), createdAt: saved?.createdAt || null }
+    messages.value = [...messages.value, shown]
   } catch (error) {
     if (error?.message) ElMessage.error(error.message)
   }
@@ -1009,11 +1113,23 @@ async function runPlot(id) {
   localExtras.value = { ...localExtras.value, [found.sessionId]: list }
 }
 
+function onPageHide() {
+  flushPendingWorkflowPersist()
+}
+
 onMounted(async () => {
+  window.addEventListener('pagehide', onPageHide)
+  document.addEventListener('visibilitychange', onPageHide)
   await refreshWorkbench()
   if (sessions.value[0]) {
     await selectSession(sessions.value[0].id)
   }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', onPageHide)
+  document.removeEventListener('visibilitychange', onPageHide)
+  clearTimeout(persistTimer)
 })
 </script>
 
@@ -1050,6 +1166,8 @@ onMounted(async () => {
         @plot-run="runPlot"
         @workflow-run-start="onWorkflowRunStart"
         @workflow-run-done="onWorkflowRunDone"
+        @workflow-run-cancel="onWorkflowRunCancel"
+        @workflow-progress="onWorkflowProgress"
         @workflow-outputs="onWorkflowOutputs"
       />
       <ChatComposer v-model="draft" :disabled="sending" @send="send" />

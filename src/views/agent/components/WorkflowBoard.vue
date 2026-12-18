@@ -1,10 +1,15 @@
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import WorkflowNode from './WorkflowNode.vue'
-import { fetchAgentRunSnapshot, streamAgentRun, toAgentRunAlgorithm } from '@/api/agentRun'
+import {
+  fetchAgentRunSnapshot,
+  fetchWorkflowTaskSnapshot,
+  streamAgentRun,
+  toAgentRunAlgorithm,
+} from '@/api/agentRun'
 import { fetchWorkflowTask } from '@/api/llmChat'
-import { registerQueuedTask } from '@/api/task'
+import { cancelTask, registerQueuedTask } from '@/api/task'
 import { markAlgorithmTreeDone } from '@/api/llmChat'
 import {
   collectAlgorithmOuts,
@@ -26,9 +31,17 @@ const props = defineProps({
   sessionId: { type: String, default: '' },
 })
 
-const emit = defineEmits(['run-start', 'run-done', 'outputs'])
+const emit = defineEmits(['run-start', 'run-done', 'run-cancel', 'progress-sync', 'outputs'])
 
 const starting = ref(false)
+const cancelled = ref(Boolean(props.group?.cancelled))
+const cancelling = ref(false)
+const isCancelled = computed(
+  () =>
+    cancelled.value ||
+    Boolean(props.group?.cancelled) ||
+    props.group?.algorithm?.message === t('workflow.cancelled'),
+)
 const uploadingOuts = ref(false)
 const uploadProgress = ref(0)
 const uploadPhase = ref('')
@@ -239,6 +252,7 @@ const summaryText = computed(() => {
     return `${t('workflow.allDone')} · ${summaryProgress.value}%`
   }
   if (summaryStatus.value === 'failed') {
+    if (isCancelled.value) return t('workflow.cancelled')
     return `${t('workflow.failed')} · ${summaryProgress.value}%`
   }
   if (phase.value === 'running') {
@@ -246,7 +260,12 @@ const summaryText = computed(() => {
   }
   return t('workflow.branch', { busy: busy.value, total: treeNodes.value.length })
 })
+const showCancel = computed(() => {
+  if (isCancelled.value || phase.value === 'done') return false
+  return starting.value || phase.value === 'running'
+})
 const runLabel = computed(() => {
+  if (isCancelled.value) return t('workflow.cancelled')
   if (phase.value === 'done') return t('workflow.done')
   if (awaitingBoundaryInput.value) return t('workflow.awaitingBoundaryShort')
   if (phase.value === 'running') return t('workflow.running')
@@ -334,6 +353,7 @@ function syncNode(localRoot, remoteRoot) {
     const local = findLocalNodeForRemote(localRoot, localMap, remote)
     if (local) applyRemoteNodeState(local, remote)
   })
+  emit('progress-sync', props.group)
 }
 
 function onUploadProgress(event) {
@@ -341,11 +361,25 @@ function onUploadProgress(event) {
   uploadProgress.value = Number(event?.percent) || 0
 }
 
-async function resolvePendingPublications(pendingList = [], runEventId = '') {
+async function resolvePendingPublications(pendingList = [], runEventId = '', taskId = '') {
   let publications = pendingPublicationRecords({ pendingPublications: pendingList })
   if (!publications.length) publications = pendingPublicationRecords(pendingList)
   const hasOutputs = publications.some((pub) => Array.isArray(pub?.outputs) && pub.outputs.length)
-  if (hasOutputs || !runEventId) return publications
+  if (hasOutputs) return publications
+
+  // 结束帧经常不带 outputs，成果在 GET /v1/workflow-tasks/{taskId}
+  const numericTaskId = String(taskId || '').trim()
+  if (numericTaskId) {
+    try {
+      const taskSnapshot = await fetchWorkflowTaskSnapshot(numericTaskId, { signal: abortCtrl?.signal })
+      const fromTask = pendingPublicationRecords(taskSnapshot)
+      if (fromTask.length) return fromTask
+    } catch {
+      // 任务快照失败时再试 event 快照
+    }
+  }
+
+  if (!runEventId) return publications
 
   try {
     const snapshot = await fetchAgentRunSnapshot(runEventId, { signal: abortCtrl?.signal })
@@ -375,7 +409,7 @@ async function publishOutputs(root, pendingList = [], runEventId = '', taskId = 
   uploadProgress.value = 0
   uploadPhase.value = 'upload'
 
-  const publications = await resolvePendingPublications(pendingList, runEventId)
+  const publications = await resolvePendingPublications(pendingList, runEventId, taskId)
   const treeOuts = collectAlgorithmOuts(root)
   const resolvedTaskId =
     String(publications.find((item) => item?.taskId)?.taskId || '') ||
@@ -422,6 +456,51 @@ function stop() {
     abortCtrl = null
   }
   starting.value = false
+}
+
+function markTreeCancelled(node) {
+  if (!node || typeof node !== 'object') return
+  node.message = t('workflow.cancelled')
+  if (node.status !== 'succeeded') {
+    node.status = 'failed'
+    node.stage = ''
+  }
+  const children = Array.isArray(node.children) ? node.children : []
+  children.forEach(markTreeCancelled)
+}
+
+async function onCancel() {
+  if (!showCancel.value || cancelling.value) return
+  const id = String(props.group?.taskId || '').trim()
+  if (!id) {
+    ElMessage.warning(t('workflow.cancelNeedTask'))
+    return
+  }
+  try {
+    await ElMessageBox.confirm(t('system.taskCancelConfirm', { id }), t('system.taskCancel'), {
+      type: 'warning',
+      customClass: 'system-message-box',
+      confirmButtonText: t('system.taskCancel'),
+      cancelButtonText: t('system.cancel'),
+    })
+  } catch {
+    return
+  }
+  cancelling.value = true
+  try {
+    await cancelTask(id)
+    cancelled.value = true
+    if (props.group) props.group.cancelled = true
+    awaitingBoundaryInput.value = false
+    markTreeCancelled(props.group?.algorithm)
+    stop()
+    emit('run-cancel', props.group)
+    ElMessage.success(t('workflow.cancelled'))
+  } catch {
+    // 拦截器已提示
+  } finally {
+    cancelling.value = false
+  }
 }
 
 function collectSelectedInputs(root, workflow) {
@@ -562,11 +641,13 @@ async function start() {
       },
     })
     await previewChain
-    // 等待田间编号时只登记已落盘成果，不把未完成节点刷成 100%
-    if (pendingPublications.length) {
+    if (isCancelled.value) return
+    const waiting = awaitingBoundaryInput.value || treeHasUnfinished(root)
+    // 等待田间编号时只登记流里已经带上的成果；真正跑完后用任务快照补齐再登记
+    if (pendingPublications.length || !waiting) {
       await publishOutputs(root, pendingPublications, eventId.value, taskId)
     }
-    if (awaitingBoundaryInput.value || treeHasUnfinished(root)) {
+    if (waiting) {
       starting.value = false
       return
     }
@@ -586,6 +667,19 @@ async function start() {
   }
 }
 
+function treeHasRuntimeProgress(node) {
+  if (!node || typeof node !== 'object') return false
+  const progress = Number(node.progress)
+  if (Number.isFinite(progress) && progress > 0) return true
+  if (node.status && node.status !== 'pending') return true
+  const children = Array.isArray(node.children) ? node.children : []
+  return children.some(treeHasRuntimeProgress)
+}
+
+onMounted(() => {
+  if (treeHasRuntimeProgress(props.group?.algorithm)) emit('progress-sync', props.group)
+})
+
 onBeforeUnmount(stop)
 </script>
 
@@ -597,7 +691,16 @@ onBeforeUnmount(stop)
         <p>{{ group.description || t('workflow.hint') }}</p>
       </div>
       <div class="tools">
-        <button type="button" class="run" :disabled="phase !== 'idle'" @click="start">{{ runLabel }}</button>
+        <button
+          v-if="showCancel"
+          type="button"
+          class="cancel"
+          :disabled="cancelling"
+          @click="onCancel"
+        >
+          {{ cancelling ? t('system.loading') : t('system.taskCancel') }}
+        </button>
+        <button type="button" class="run" :class="{ 'is-cancelled': isCancelled }" :disabled="phase !== 'idle' || isCancelled" @click="start">{{ runLabel }}</button>
       </div>
     </header>
     <div v-if="uploadingOuts && uploadCount" class="upload-progress">
@@ -720,6 +823,24 @@ small {
   font-weight: 700;
 }
 
+.tools button.cancel {
+  color: #ffb4b4;
+  border-color: rgba(224, 112, 112, 0.55);
+  background: transparent;
+}
+
+.tools button.cancel:hover:not(:disabled) {
+  border-color: rgba(255, 160, 160, 0.9);
+}
+
+.tools button.run.is-cancelled,
+.tools button.run.is-cancelled:disabled {
+  opacity: 1;
+  color: #ffd7d7;
+  border: 1px solid rgba(224, 112, 112, 0.55);
+  background: rgba(80, 24, 24, 0.72);
+}
+
 .tools button.run:disabled {
   opacity: 0.55;
 }
@@ -727,6 +848,11 @@ small {
 .tools button:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+.tools button.run.is-cancelled:disabled {
+  opacity: 1;
+  cursor: default;
 }
 
 .upload-progress {

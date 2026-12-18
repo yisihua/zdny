@@ -178,6 +178,94 @@ export function parseWorkflowDoneMessage(content) {
   }
 }
 
+/** 取消瞬间的节点进度，刷新后工作流卡片里还是开跑前的 0 */
+export function collectNodeProgress(node, list = []) {
+  if (!node || typeof node !== 'object') return list
+  const id = String(node.id || '').trim()
+  if (id) {
+    const progress = Number(node.progress)
+    list.push({
+      id,
+      progress: Number.isFinite(progress) ? progress : 0,
+      status: node.status || '',
+    })
+  }
+  const children = Array.isArray(node.children) ? node.children : []
+  children.forEach((child) => collectNodeProgress(child, list))
+  return list
+}
+
+/** 把记下的进度写回算法树。keepHigher 时不让快照里的 0 盖掉取消前的进度 */
+export function applyNodeProgress(node, records, { keepHigher = false } = {}) {
+  const map = new Map()
+  ;(Array.isArray(records) ? records : []).forEach((item) => {
+    const id = String(item?.id || '').trim()
+    if (!id) return
+    const progress = Number(item.progress)
+    const prev = map.get(id)
+    if (!prev || (Number.isFinite(progress) && progress >= Number(prev.progress))) map.set(id, item)
+  })
+  const walk = (current) => {
+    if (!current || typeof current !== 'object') return
+    const saved = map.get(String(current.id || '').trim())
+    if (saved) {
+      const next = Number(saved.progress)
+      const currentValue = Number(current.progress)
+      const higher = Number.isFinite(next) && (!Number.isFinite(currentValue) || next > currentValue)
+      if (Number.isFinite(next) && (!keepHigher || higher)) current.progress = next
+      if (saved.status === 'succeeded') current.status = 'succeeded'
+      else if (saved.status && !keepHigher) current.status = saved.status
+    }
+    const children = Array.isArray(current.children) ? current.children : []
+    children.forEach(walk)
+  }
+  walk(node)
+}
+
+/** 写入会话：工作流已取消（刷新后仍显示「已取消」，并带回取消前进度） */
+export function serializeWorkflowCancelledMessage(group) {
+  const name = group?.name || group?.algorithm?.name || '工作流'
+  const taskId = String(group?.taskId || '').trim()
+  const payload = {
+    type: 'workflow_cancelled',
+    groupId: group?.id || group?.algorithm?.id || '',
+    name,
+    text: `已取消：${name}`,
+    at: new Date().toISOString(),
+    nodes: collectNodeProgress(group?.algorithm),
+  }
+  if (taskId) payload.taskId = taskId
+  return JSON.stringify(payload)
+}
+
+export function parseWorkflowCancelledMessage(content) {
+  const raw = String(content || '').trim()
+  if (!raw.startsWith('{')) return null
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed?.type !== 'workflow_cancelled') return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+export function markGroupCancelled(group) {
+  if (!group || typeof group !== 'object') return
+  group.cancelled = true
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return
+    node.message = '已取消'
+    if (node.status !== 'succeeded') {
+      node.status = 'failed'
+      node.stage = ''
+    }
+    const children = Array.isArray(node.children) ? node.children : []
+    children.forEach(walk)
+  }
+  walk(group.algorithm)
+}
+
 /**
  * 仅在出现 workflow_done 时把历史工作流卡片恢复为已完成。
  * 中间产物（分割结果、待编号边界）也会写入 outputs，不能据此把未完成节点刷成 100%。
@@ -185,10 +273,14 @@ export function parseWorkflowDoneMessage(content) {
 export function applyWorkflowCompletionToMessages(messages) {
   const list = Array.isArray(messages) ? messages : []
   const doneGroupIds = new Set()
+  const cancelledGroupIds = new Set()
 
   list.forEach((item) => {
     if (item?.type === 'workflow_done' && item.groupId) {
       doneGroupIds.add(String(item.groupId))
+    }
+    if (item?.type === 'workflow_cancelled' && item.groupId) {
+      cancelledGroupIds.add(String(item.groupId))
     }
   })
 
@@ -197,21 +289,31 @@ export function applyWorkflowCompletionToMessages(messages) {
     if (item?.type !== 'workflow' || !item.group?.algorithm) continue
 
     const groupId = String(item.group.id || item.group.algorithm.id || '')
+    let cancelled = Boolean(groupId && cancelledGroupIds.has(groupId))
     let done = Boolean(groupId && doneGroupIds.has(groupId))
 
-    if (!done) {
+    for (let j = i + 1; j < list.length && (!cancelled || !done); j += 1) {
+      const later = list[j]
+      if (later?.type === 'workflow') break
+      const sameGroup = !later.groupId || String(later.groupId) === groupId
+      if (!sameGroup) continue
+      if (later?.type === 'workflow_cancelled') cancelled = true
+      if (later?.type === 'workflow_done') done = true
+    }
+
+    if (cancelled) {
+      const saved = []
       for (let j = i + 1; j < list.length; j += 1) {
         const later = list[j]
         if (later?.type === 'workflow') break
-        if (later?.type === 'workflow_done') {
-          if (!later.groupId || String(later.groupId) === groupId) {
-            done = true
-            break
-          }
-        }
+        if (later?.type !== 'workflow_cancelled' || !Array.isArray(later.nodes)) continue
+        const sameGroup = !later.groupId || String(later.groupId) === groupId
+        if (sameGroup) saved.push(...later.nodes)
       }
+      applyNodeProgress(item.group.algorithm, saved)
+      markGroupCancelled(item.group)
+      continue
     }
-
     if (done) markAlgorithmTreeDone(item.group.algorithm)
   }
 
